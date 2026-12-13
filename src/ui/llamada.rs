@@ -41,7 +41,8 @@ pub fn ventana(app: &mut App, ctx: &egui::Context) {
     };
     ctx.request_repaint_after(std::time::Duration::from_millis(500));
 
-    if !sonando && (llamada.camara || llamada.video_remoto) {
+    let llega_video = crate::videollamada::cuadro_remoto().is_some_and(|c| c.llegada.elapsed() < std::time::Duration::from_millis(1500));
+    if !sonando && (llamada.camara || llamada.video_remoto || llega_video) {
         ventana_video(app, ctx, &llamada, &nombre, &estado_txt);
         return;
     }
@@ -198,8 +199,10 @@ fn ventana_video(app: &mut App, ctx: &egui::Context, llamada: &crate::estado::Es
                     let zona = r.shrink2(vec2(0.0, 0.0));
                     // Video del otro (o su foto si no manda video).
                     // Si deja de llegar video (apagó la cámara o salió de la app), se muestra su foto.
+                    // (No se espera el aviso "Enabled": en una videollamada desde el inicio el teléfono no
+                    // lo manda; basta con que lleguen cuadros.)
                     let remoto = crate::videollamada::cuadro_remoto()
-                        .filter(|c| llamada.video_remoto && c.llegada.elapsed() < std::time::Duration::from_millis(1500));
+                        .filter(|c| c.llegada.elapsed() < std::time::Duration::from_millis(1500));
                     match remoto {
                         Some(c) => {
                             let tex = textura(ctx, "remoto", &c);

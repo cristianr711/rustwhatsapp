@@ -273,7 +273,7 @@ pub async fn llamar(client: Arc<Client>, estado: Compartido, jid: String, video:
     let destino: whatsapp_rust::Jid = jid.parse().map_err(|_| "número no válido".to_string())?;
     poner_estado(
         &estado,
-        Some(EstadoLlamada { jid: jid.clone(), entrante: false, video, fase: "Llamando…".into(), camara: video, ..Default::default() }),
+        Some(EstadoLlamada { jid: jid.clone(), entrante: false, video, fase: "Llamando…".into(), camara: video, video_remoto: video, ..Default::default() }),
     );
     let (fuente, sumidero) = match abrir_audio() {
         Ok(a) => a,
