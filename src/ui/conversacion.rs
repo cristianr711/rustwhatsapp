@@ -2852,6 +2852,7 @@ fn barra_escribir(app: &mut App, ui: &mut Ui, r: Rect, d: &DatosChat, edicion: O
             .text_color(TEXTO())
             .desired_width(campo.width()),
     );
+    menu_pegar(&resp, &mut app.entrada, Id::new("entrada_mensaje"));
     // "Escribiendo…" (no al editar un mensaje ya enviado).
     if resp.changed() && edicion.is_none() && d.conectado {
         if app.entrada.trim().is_empty() {
@@ -4172,4 +4173,69 @@ fn icono_reloj(p: &Painter, c: Pos2, t: f32, color: Color32) {
     p.circle_stroke(c, t * 0.42, s);
     p.line_segment([c, c + vec2(0.0, -t * 0.26)], s);
     p.line_segment([c, c + vec2(t * 0.18, t * 0.1)], s);
+}
+
+/// Lee texto del portapapeles del sistema.
+pub fn texto_portapapeles() -> Option<String> {
+    arboard::Clipboard::new().ok()?.get_text().ok().filter(|t| !t.is_empty())
+}
+
+/// Menú del clic derecho en un campo de texto: Pegar, Copiar, Cortar, Seleccionar todo.
+/// `id` es el id del TextEdit (para saber dónde está el cursor y qué hay seleccionado).
+pub fn menu_pegar(resp: &egui::Response, texto: &mut String, id: Id) {
+    let ctx = resp.ctx.clone();
+    resp.context_menu(|ui| {
+        ui.set_min_width(170.0);
+        let estado = egui::text_edit::TextEditState::load(&ctx, id);
+        let total = texto.chars().count();
+        // Selección actual (en caracteres); sin estado = cursor al final.
+        let (ini, fin) = estado
+            .as_ref()
+            .and_then(|s| s.cursor.char_range())
+            .map(|r| {
+                let (a, b) = (r.primary.index.0.min(total), r.secondary.index.0.min(total));
+                (a.min(b), a.max(b))
+            })
+            .unwrap_or((total, total));
+        let byte = |t: &str, c: usize| t.char_indices().nth(c).map(|(i, _)| i).unwrap_or(t.len());
+        let seleccion: String = texto.chars().skip(ini).take(fin - ini).collect();
+        let mut nuevo_cursor: Option<usize> = None;
+        if ui.button("Pegar").clicked() {
+            if let Some(p) = texto_portapapeles() {
+                let p = p.replace("\r\n", "\n");
+                let (bi, bf) = (byte(texto, ini), byte(texto, fin));
+                texto.replace_range(bi..bf, &p);
+                nuevo_cursor = Some(ini + p.chars().count());
+            }
+            ui.close();
+        }
+        if ui.add_enabled(!seleccion.is_empty(), egui::Button::new("Copiar")).clicked() {
+            ctx.copy_text(seleccion.clone());
+            ui.close();
+        }
+        if ui.add_enabled(!seleccion.is_empty(), egui::Button::new("Cortar")).clicked() {
+            ctx.copy_text(seleccion.clone());
+            let (bi, bf) = (byte(texto, ini), byte(texto, fin));
+            texto.replace_range(bi..bf, "");
+            nuevo_cursor = Some(ini);
+            ui.close();
+        }
+        if ui.add_enabled(total > 0, egui::Button::new("Seleccionar todo")).clicked() {
+            if let Some(mut s) = estado.clone() {
+                s.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(total),
+                )));
+                s.store(&ctx, id);
+            }
+            ctx.memory_mut(|m| m.request_focus(id));
+            ui.close();
+        }
+        if let Some(c) = nuevo_cursor {
+            let mut s = estado.unwrap_or_default();
+            s.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(c))));
+            s.store(&ctx, id);
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+    });
 }

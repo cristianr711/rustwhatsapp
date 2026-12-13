@@ -15,7 +15,9 @@ rcgen = { version = "=0.14.10", default-features = false }
 whatsapp-rust = { version = "0.8", features = ["voip-mlow", "voip-relay-native"] }
 async-channel = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
-eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "clipboard"] }
+# Leer el portapapeles desde el menú del clic derecho ("Pegar").
+arboard = { version = "3.7", default-features = false }
 egui = "0.38"
 # Emojis a color (Noto Color Emoji del sistema).
 epaint = { version = "0.38", features = ["color_fonts"] }

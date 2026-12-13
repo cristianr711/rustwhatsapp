@@ -12,6 +12,7 @@ mod media;
 mod ipc;
 mod llamadas;
 mod sistema;
+mod videollamada;
 
 fn icono() -> egui::IconData {
     // Icono de la app (assets/whatsapp.png, el mismo del banner), incluido en el ejecutable.
@@ -43,6 +44,11 @@ fn main() -> eframe::Result {
     let tx = conexion::iniciar(estado.clone());
     // Control local para el servidor MCP (mcp/whatsapp_mcp.py).
     ipc::iniciar(estado.clone(), tx.clone());
+    // Para pruebas: WHATSAPP_PRUEBA_VIDEO=1 abre la ventana de videollamada en espejo (mi cámara
+    // se codifica y se decodifica como si fuera el video del otro). No llama a nadie.
+    if std::env::var_os("WHATSAPP_PRUEBA_VIDEO").is_some() {
+        videollamada::prueba_espejo(estado.clone());
+    }
     // Para pruebas: abrir un chat al iniciar sin marcarlo como leído.
     if let Ok(chat) = std::env::var("WHATSAPP_CHAT") {
         estado.lock().unwrap().abierto = Some(chat.clone());

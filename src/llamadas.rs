@@ -7,8 +7,8 @@
 //! - Estado para la interfaz: `Estado::llamada` (quién, entrante/saliente, fase, inicio, silencio).
 //! - Una sola llamada a la vez (como WhatsApp Web).
 //!
-//! Videollamadas: la librería transporta H.264 ya codificado; queda para un segundo paso
-//! (x264enc / avdec_h264 están instalados). Por ahora las videollamadas se hacen solo con audio.
+//! Videollamadas: la librería transporta H.264 ya codificado; la cámara y la pantalla están en
+//! `videollamada.rs` (x264enc / avdec_h264 con gst-launch).
 
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use whatsapp_rust::Client;
-use whatsapp_rust::voip::CallHandle;
+use whatsapp_rust::voip::{CallEvent, CallHandle, VideoState, VideoUpgradeToken};
 use whatsapp_rust::wacore::types::call::{CallAction, IncomingCall};
 
 use crate::estado::{self, Compartido, EstadoLlamada};
@@ -28,6 +28,8 @@ const BLOQUE: usize = 960;
 static ENTRANTE: Mutex<Option<IncomingCall>> = Mutex::new(None);
 /// Llamada en curso.
 static ACTUAL: Mutex<Option<CallHandle>> = Mutex::new(None);
+/// Petición del otro para pasar a videollamada (se acepta al encender la cámara).
+static PETICION_VIDEO: Mutex<Option<VideoUpgradeToken>> = Mutex::new(None);
 /// Procesos de micrófono y altavoz de la llamada en curso.
 static AUDIO: Mutex<Option<Audio>> = Mutex::new(None);
 
@@ -122,8 +124,49 @@ fn vigilar(handle: CallHandle, estado: Compartido) {
     let motivo: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     if let Some(mut eventos) = handle.take_events() {
         let motivo = motivo.clone();
+        let estado_ev = estado.clone();
         tokio::spawn(async move {
             while let Ok(ev) = eventos.recv().await {
+                if let CallEvent::PeerVideoStateChanged { state, upgrade_token, orientation, .. } = &ev {
+                    log::info!("llamada: video del otro → {state:?} (orientación {orientation:?})");
+                    let mut e = estado_ev.lock().unwrap();
+                    if let Some(l) = e.llamada.as_mut() {
+                        match state {
+                            VideoState::UpgradeRequest | VideoState::UpgradeRequestV2 => {
+                                if let Some(t) = upgrade_token {
+                                    *PETICION_VIDEO.lock().unwrap() = Some(*t);
+                                }
+                                if l.camara {
+                                    // Ya tengo la cámara encendida: se acepta solo.
+                                    l.peticion_video = false;
+                                } else {
+                                    l.peticion_video = true;
+                                }
+                                l.video_remoto = true;
+                            }
+                            VideoState::Enabled | VideoState::UpgradeAccept => {
+                                l.video_remoto = true;
+                                l.peticion_video = false;
+                            }
+                            VideoState::Stopped
+                            | VideoState::Disabled
+                            | VideoState::Paused
+                            | VideoState::UpgradeCancel
+                            | VideoState::UpgradeCancelByTimeout => {
+                                l.video_remoto = false;
+                                l.peticion_video = false;
+                                *PETICION_VIDEO.lock().unwrap() = None;
+                            }
+                            VideoState::UpgradeReject | VideoState::UpgradeRejectByTimeout => {
+                                e.aviso = Some("No aceptó la videollamada".into());
+                            }
+                            _ => {}
+                        }
+                    }
+                    drop(e);
+                    estado::redibujar();
+                    continue;
+                }
                 let texto = format!("{ev:?}");
                 if texto.starts_with("RtcpReceived") {
                     continue;
@@ -169,6 +212,8 @@ fn vigilar(handle: CallHandle, estado: Compartido) {
         vigia.abort();
         log::info!("llamada terminada: fase={:?} stats={:?}", handle.phase(), handle.media_stats());
         cerrar_audio();
+        crate::videollamada::cerrar_todo();
+        *PETICION_VIDEO.lock().unwrap() = None;
         *ACTUAL.lock().unwrap() = None;
         let fin = estado.lock().unwrap().llamada.as_ref().map(|l| (l.jid.clone(), l.entrante, l.video, l.inicio));
         if let Some((jid, entrante, video, inicio)) = fin {
@@ -199,7 +244,7 @@ pub fn al_recibir(estado: &Compartido, inc: &IncomingCall) -> bool {
             *ENTRANTE.lock().unwrap() = Some(inc.clone());
             poner_estado(
                 estado,
-                Some(EstadoLlamada { jid, entrante: true, video: *is_video, fase: "Llamada entrante".into(), inicio: None, silenciado: false }),
+                Some(EstadoLlamada { jid, entrante: true, video: *is_video, fase: "Llamada entrante".into(), ..Default::default() }),
             );
             true
         }
@@ -222,7 +267,7 @@ pub async fn llamar(client: Arc<Client>, estado: Compartido, jid: String, video:
     let destino: whatsapp_rust::Jid = jid.parse().map_err(|_| "número no válido".to_string())?;
     poner_estado(
         &estado,
-        Some(EstadoLlamada { jid: jid.clone(), entrante: false, video, fase: "Llamando…".into(), inicio: None, silenciado: false }),
+        Some(EstadoLlamada { jid: jid.clone(), entrante: false, video, fase: "Llamando…".into(), camara: video, ..Default::default() }),
     );
     let (fuente, sumidero) = match abrir_audio() {
         Ok(a) => a,
@@ -233,7 +278,20 @@ pub async fn llamar(client: Arc<Client>, estado: Compartido, jid: String, video:
     };
     let voip = client.voip();
     log::info!("llamada saliente a {jid} (video={video})");
-    match voip.call(&destino).audio(fuente, sumidero).start().await {
+    let mut saliente = voip.call(&destino).audio(fuente, sumidero);
+    if video {
+        match crate::videollamada::abrir_camara() {
+            Ok(cam) => saliente = saliente.video(cam, crate::videollamada::pantalla()),
+            Err(e) => {
+                log::warn!("videollamada sin cámara: {e}");
+                if let Some(l) = estado.lock().unwrap().llamada.as_mut() {
+                    l.camara = false;
+                }
+                avisar(&estado, format!("No se pudo encender la cámara: {e}"));
+            }
+        }
+    }
+    match saliente.start().await {
         Ok(h) => {
             log::info!("llamada {} iniciada, fase={:?}", h.call_id(), h.phase());
             *ACTUAL.lock().unwrap() = Some(h.clone());
@@ -243,6 +301,7 @@ pub async fn llamar(client: Arc<Client>, estado: Compartido, jid: String, video:
         Err(e) => {
             log::warn!("llamada a {jid} falló al empezar: {e:?}");
             cerrar_audio();
+            crate::videollamada::cerrar_todo();
             poner_estado(&estado, None);
             Err(format!("no se pudo llamar: {e}"))
         }
@@ -255,10 +314,24 @@ pub async fn contestar(client: Arc<Client>, estado: Compartido) -> Result<(), St
     cambiar_fase(&estado, "Conectando…", false);
     let (fuente, sumidero) = abrir_audio()?;
     let voip = client.voip();
-    match voip.accept(&inc).audio(fuente, sumidero).start().await {
+    let es_video = matches!(&inc.action, CallAction::Offer { is_video: true, .. });
+    let mut aceptar = voip.accept(&inc).audio(fuente, sumidero);
+    let mut con_camara = false;
+    if es_video {
+        match crate::videollamada::abrir_camara() {
+            Ok(cam) => {
+                aceptar = aceptar.video(cam, crate::videollamada::pantalla());
+                con_camara = true;
+            }
+            Err(e) => avisar(&estado, format!("No se pudo encender la cámara: {e}")),
+        }
+    }
+    match aceptar.start().await {
         Ok(h) => {
             if let Some(l) = estado.lock().unwrap().llamada.as_mut() {
                 l.entrante = true;
+                l.camara = con_camara;
+                l.video_remoto = es_video;
             }
             *ACTUAL.lock().unwrap() = Some(h.clone());
             vigilar(h, estado);
@@ -266,6 +339,7 @@ pub async fn contestar(client: Arc<Client>, estado: Compartido) -> Result<(), St
         }
         Err(e) => {
             cerrar_audio();
+            crate::videollamada::cerrar_todo();
             poner_estado(&estado, None);
             Err(format!("no se pudo contestar: {e}"))
         }
@@ -304,5 +378,41 @@ pub async fn silenciar(estado: Compartido, silencio: bool) -> Result<(), String>
         }
         estado::redibujar();
     }
+    Ok(())
+}
+
+fn avisar(estado: &Compartido, texto: String) {
+    estado.lock().unwrap().aviso = Some(texto);
+    estado::redibujar();
+}
+
+/// Encender / apagar mi cámara durante la llamada. Si el otro pidió videollamada, encenderla la acepta.
+pub async fn camara(estado: Compartido, encender: bool) -> Result<(), String> {
+    let Some(h) = ACTUAL.lock().unwrap().clone() else { return Err("no hay llamada en curso".into()) };
+    if encender {
+        let cam = crate::videollamada::abrir_camara()?;
+        let pantalla = crate::videollamada::pantalla();
+        let peticion = PETICION_VIDEO.lock().unwrap().take();
+        let res = match peticion {
+            Some(t) => h.accept_video(t, cam, pantalla).await,
+            None => h.start_video(cam, pantalla).await,
+        };
+        if let Err(e) = res {
+            crate::videollamada::cerrar_camara();
+            return Err(format!("{e}"));
+        }
+        log::info!("llamada: cámara encendida");
+    } else {
+        crate::videollamada::cerrar_camara();
+        let _ = h.stop_video().await;
+        log::info!("llamada: cámara apagada");
+    }
+    if let Some(l) = estado.lock().unwrap().llamada.as_mut() {
+        l.camara = encender;
+        if encender {
+            l.peticion_video = false;
+        }
+    }
+    estado::redibujar();
     Ok(())
 }

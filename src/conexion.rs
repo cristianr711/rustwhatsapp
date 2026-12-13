@@ -91,6 +91,8 @@ pub enum Comando {
     Rechazar,
     Colgar,
     SilenciarLlamada(bool),
+    /// Encender / apagar la cámara en la llamada.
+    CamaraLlamada(bool),
     /// Publica un estado con foto o video del disco (pie opcional).
     EstadoMedia { ruta: PathBuf, texto: String },
 }
@@ -1716,6 +1718,10 @@ fn atender(
         Comando::SilenciarLlamada(s) => {
             let e2 = estado.clone();
             lanzar(estado, "No se pudo silenciar", async move { llamadas::silenciar(e2, s).await });
+        }
+        Comando::CamaraLlamada(on) => {
+            let e2 = estado.clone();
+            lanzar(estado, "No se pudo cambiar la cámara", async move { llamadas::camara(e2, on).await });
         }
         Comando::EstadoMedia { ruta, texto } => {
             let e2 = estado.clone();

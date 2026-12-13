@@ -282,6 +282,12 @@ pub struct EstadoLlamada {
     /// Momento en que se conectó (para el cronómetro).
     pub inicio: Option<Instant>,
     pub silenciado: bool,
+    /// Mi cámara está encendida (mando video).
+    pub camara: bool,
+    /// El otro está mandando video.
+    pub video_remoto: bool,
+    /// El otro pidió pasar a videollamada (esperando que yo encienda la cámara).
+    pub peticion_video: bool,
 }
 
 pub struct Estado {
