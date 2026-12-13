@@ -33,9 +33,13 @@ pub enum Comando {
     /// Menú de adjuntar: video, audio, sticker (de una imagen), contacto, encuesta y evento.
     EnviarVideo { chat: String, ruta: PathBuf, texto: String },
     EnviarAudio { chat: String, ruta: PathBuf },
+    /// Nota de voz grabada con el micrófono (grabadora.rs): ogg Opus, duración y forma de onda.
+    EnviarNotaVoz { chat: String, ruta: PathBuf, segundos: u32, ondas: Vec<u8>, cita: Option<Cita> },
     CrearSticker { chat: String, ruta: PathBuf },
     EnviarContacto { chat: String, nombre: String, numero: String },
     CrearEncuesta { chat: String, pregunta: String, opciones: Vec<String>, multiple: bool },
+    /// Votar en una encuesta (`opciones` vacío = quitar mi voto).
+    VotarEncuesta { chat: String, id: String, opciones: Vec<String> },
     CrearEvento { chat: String, nombre: String, descripcion: String, inicio: i64, lugar: String },
     CerrarSesion,
     /// Pedir al teléfono el historial de un chat (`anteriores` = mensajes más viejos que los que tengo;
@@ -100,6 +104,8 @@ pub enum Comando {
     SilenciarLlamada(bool),
     /// Encender / apagar la cámara en la llamada.
     CamaraLlamada(bool),
+    /// Compartir mi pantalla en la llamada (true) o dejar de compartir (false).
+    CompartirPantalla(bool),
     /// Publica un estado con foto o video del disco (pie opcional).
     EstadoMedia { ruta: PathBuf, texto: String },
 }
@@ -749,6 +755,7 @@ fn registrar_llamada(estado: &Compartido, c: &whatsapp_rust::wacore::types::call
         CallAction::Offer { call_creator, is_video, group_jid, .. } => {
             let jid = group_jid.as_ref().unwrap_or(call_creator).to_non_ad_string();
             let jid = e.normalizar(&jid);
+            crate::notificaciones::llamada_entrante(&e, &jid, *is_video, ts);
             e.agregar_llamada(Llamada { jid, ts, entrante: true, video: *is_video, perdida: false, duracion: 0 });
         }
         CallAction::Terminate { call_creator, reason, duration, .. } => {
@@ -869,6 +876,7 @@ fn desde_historial(e: &mut estado::Estado, wmi: &wa::WebMessageInfo, grupo_o_est
         eliminado,
         reenviado: wmi.message.as_option().map(nivel_reenvio).unwrap_or(0),
         enlace: wmi.message.as_option().and_then(|m| media::extraer_enlace(&id_enlace, m)),
+        encuesta: crate::encuestas::desde_historial(e, wmi),
         ..Default::default()
     })
 }
@@ -1010,6 +1018,9 @@ fn manejar_mensaje(estado: &Compartido, ctx: &MessageContext) {
     if manejar_control(estado, ctx) {
         return;
     }
+    if crate::encuestas::manejar_voto(estado, ctx) {
+        return;
+    }
     let src = &ctx.info.source;
     let id = ctx.info.id.to_string();
     let Some((texto, media)) = media::extraer(&id, &ctx.message) else { return };
@@ -1051,8 +1062,10 @@ fn manejar_mensaje(estado: &Compartido, ctx: &MessageContext) {
         cita,
         reenviado: nivel_reenvio(&ctx.message),
         enlace: media::extraer_enlace(&id_enlace, &ctx.message),
+        encuesta: crate::encuestas::desde_recibido(&e, ctx),
         ..Default::default()
     };
+    crate::notificaciones::mensaje_entrante(&e, &chat, &m);
     e.agregar(&chat, m, !es_estado);
     drop(e);
     estado::redibujar();
@@ -1209,6 +1222,11 @@ fn atender(
                 agregar_enviado(&estado, &chat, res.map(|(id, m)| (id, texto, Some(m))));
             });
         }
+        Comando::EnviarNotaVoz { chat, ruta, segundos, ondas, cita } => {
+            tokio::spawn(async move {
+                crate::adjuntos::enviar_nota_voz(&client, &estado, &chat, &ruta, segundos, ondas, cita).await;
+            });
+        }
         Comando::EnviarAudio { chat, ruta } => {
             tokio::spawn(async move {
                 let res = crate::adjuntos::enviar_audio(&client, &chat, &ruta).await;
@@ -1229,10 +1247,17 @@ fn atender(
         }
         Comando::CrearEncuesta { chat, pregunta, opciones, multiple } => {
             tokio::spawn(async move {
-                let res = crate::adjuntos::crear_encuesta(&client, &chat, &pregunta, &opciones, multiple).await;
-                let texto = media::texto_encuesta(&pregunta, &opciones, multiple);
-                agregar_enviado(&estado, &chat, res.map(|id| (id, texto, None)));
+                match crate::encuestas::crear(&client, &chat, &pregunta, &opciones, multiple).await {
+                    Ok((id, enc)) => {
+                        agregar_enviado(&estado, &chat, Ok((id.clone(), crate::encuestas::texto_corto(&pregunta), None)));
+                        crate::encuestas::poner_encuesta(&estado, &chat, &id, enc);
+                    }
+                    Err(err) => agregar_enviado(&estado, &chat, Err(err)),
+                }
             });
+        }
+        Comando::VotarEncuesta { chat, id, opciones } => {
+            tokio::spawn(async move { crate::encuestas::votar(&client, &estado, &chat, &id, opciones).await });
         }
         Comando::CrearEvento { chat, nombre, descripcion, inicio, lugar } => {
             tokio::spawn(async move {
@@ -1777,6 +1802,10 @@ fn atender(
         Comando::CamaraLlamada(on) => {
             let e2 = estado.clone();
             lanzar(estado, "No se pudo cambiar la cámara", async move { llamadas::camara(e2, on).await });
+        }
+        Comando::CompartirPantalla(on) => {
+            let e2 = estado.clone();
+            lanzar(estado, "No se pudo compartir la pantalla", async move { llamadas::compartir_pantalla(e2, on).await });
         }
         Comando::EstadoMedia { ruta, texto } => {
             let e2 = estado.clone();

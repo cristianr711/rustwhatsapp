@@ -40,6 +40,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Diálogos nativos para elegir archivos en Windows y macOS (en Linux se usa zenity).
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 rfd = "0.15"
+notify-rust = "4"
 
 [profile.release]
 opt-level = 3

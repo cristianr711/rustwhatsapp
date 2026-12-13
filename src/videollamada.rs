@@ -5,6 +5,8 @@
 //!   en cada IDR. La salida va por stdout y se parte en "access units" (un cuadro completo cada uno)
 //!   usando los delimitadores AUD que pone x264. Una copia pequeña (vista propia, en espejo) llega por
 //!   TCP local en RGBA.
+//! - Compartir pantalla → misma salida (mismo canal hacia la librería); solo se relanza GStreamer
+//!   con la pantalla como fuente (ximagesrc / d3d11screencapturesrc / avfvideosrc) a 1280x720.
 //! - Video del otro → se lee el tamaño del SPS y se decodifica con `avdec_h264` a RGBA de ese tamaño
 //!   (si cambia la resolución, el decodificador se reinicia en el siguiente cuadro clave).
 //!
@@ -13,8 +15,8 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use std::sync::Mutex;
 
 use whatsapp_rust::voip::VideoFrame;
@@ -24,6 +26,11 @@ use crate::estado;
 /// Tamaño de la vista propia (RGBA).
 const PROPIO_W: usize = 240;
 const PROPIO_H: usize = 180;
+/// Pantalla compartida: tamaño que se manda (con bandas negras si no es 16:9) y su vista propia.
+const PANTALLA_W: usize = 1280;
+const PANTALLA_H: usize = 720;
+const VISTA_PANTALLA_W: usize = 320;
+const VISTA_PANTALLA_H: usize = 180;
 
 /// Un cuadro listo para pintar.
 #[derive(Clone)]
@@ -62,8 +69,15 @@ pub fn olvidar_remoto() {
 /// Rotación del video del otro (cuartos de vuelta, 0..3), según los metadatos RTP.
 static ORIENTACION: AtomicU8 = AtomicU8::new(0);
 
-/// Proceso de la cámara (se mata al apagarla).
+/// Proceso de la cámara o de la pantalla (se mata al apagarla o al cambiar de fuente).
 static CAMARA: Mutex<Option<Child>> = Mutex::new(None);
+/// Canal de H.264 hacia la librería. Es el MISMO aunque se cambie de cámara a pantalla (la librería
+/// no se entera del cambio); se crea en [`abrir_fuente`] y se suelta en [`cerrar_camara`].
+static SALIDA: Mutex<Option<async_channel::Sender<Vec<u8>>>> = Mutex::new(None);
+/// Sube cada vez que se relanza la fuente: los hilos de un proceso viejo dejan de publicar.
+static GENERACION: AtomicU64 = AtomicU64::new(0);
+/// La fuente actual es la pantalla.
+static EN_PANTALLA: AtomicBool = AtomicBool::new(false);
 /// Pantalla: canal hacia el hilo que alimenta el decodificador (vive toda la llamada).
 static PANTALLA: Mutex<Option<async_channel::Sender<VideoFrame>>> = Mutex::new(None);
 /// Proceso decodificador actual.
@@ -117,56 +131,225 @@ fn fuente_camara() -> Vec<String> {
     }
 }
 
-/// Enciende la cámara. Devuelve el canal de cuadros H.264 (uno por item) para la librería.
-pub fn abrir_camara() -> Result<async_channel::Receiver<Vec<u8>>, String> {
+/// Fuentes de pantalla a probar en orden (cada una es la lista de argumentos de gst-launch que va
+/// antes del primer `!` de la tubería común).
+fn fuentes_pantalla() -> Result<Vec<Vec<String>>, String> {
+    #[allow(dead_code)]
+    fn a(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let hay = |var: &str| std::env::var_os(var).is_some_and(|v| !v.is_empty());
+        if hay("DISPLAY") {
+            // X11 (o XWayland).
+            return Ok(vec![a(&["ximagesrc", "use-damage=false", "show-pointer=true"])]);
+        }
+        if hay("WAYLAND_DISPLAY") {
+            // Wayland puro: sin el portal de captura (xdg-desktop-portal) no se sabe qué nodo de
+            // PipeWire es la pantalla; un `pipewiresrc` sin nodo podría tomar la CÁMARA. Por eso solo
+            // se intenta si se indica el nodo: WHATSAPP_PIPEWIRE_NODO=<id o nombre del nodo>.
+            return match std::env::var("WHATSAPP_PIPEWIRE_NODO") {
+                Ok(nodo) if !nodo.trim().is_empty() => {
+                    Ok(vec![vec!["pipewiresrc".into(), format!("path={}", nodo.trim()), "always-copy=true".into()]])
+                }
+                _ => Err("en Wayland sin XWayland no se puede capturar la pantalla todavía (falta el portal de PipeWire)".into()),
+            };
+        }
+        Err("no se encontró una pantalla para capturar (ni DISPLAY ni WAYLAND_DISPLAY)".into())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Ok(vec![
+            a(&["d3d11screencapturesrc", "show-cursor=true", "!", "d3d11download"]),
+            a(&["gdiscreencapsrc", "cursor=true"]),
+        ])
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Necesita el permiso "Grabación de pantalla" en Ajustes del Sistema.
+        Ok(vec![a(&["avfvideosrc", "capture-screen=true", "capture-screen-cursor=true"])])
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        Err("compartir pantalla no está disponible en este sistema".into())
+    }
+}
+
+/// Resto de la tubería (después de la fuente): H.264 por stdout + vista propia RGBA por TCP.
+/// Cámara: 640x480 @ 15 fps, en espejo en la vista. Pantalla: 1280x720 @ 15 fps (con bandas negras
+/// si la pantalla no es 16:9, así no se deforma), más bitrate para que el texto se lea, sin espejo.
+/// Los dos van a 15 fps porque la librería marca el tiempo RTP con un paso fijo de 15 fps.
+fn tuberia(pantalla: bool, puerto: u16) -> String {
+    if pantalla {
+        format!(
+            "! videorate ! video/x-raw,framerate=15/1 ! videoconvert ! videoscale add-borders=true \
+             ! video/x-raw,width={PANTALLA_W},height={PANTALLA_H},pixel-aspect-ratio=1/1,format=I420 \
+             ! tee name=t \
+             t. ! queue max-size-buffers=2 leaky=downstream \
+                ! x264enc tune=zerolatency speed-preset=ultrafast bitrate=2000 key-int-max=30 threads=2 aud=true \
+                ! video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au \
+                ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! fdsink fd=1 sync=false \
+             t. ! queue max-size-buffers=2 leaky=downstream ! videoscale add-borders=true \
+                ! video/x-raw,width={VISTA_PANTALLA_W},height={VISTA_PANTALLA_H},pixel-aspect-ratio=1/1 \
+                ! videoconvert ! video/x-raw,format=RGBA \
+                ! tcpclientsink host=127.0.0.1 port={puerto} sync=false"
+        )
+    } else {
+        format!(
+            "! videoconvert ! videoscale ! videorate ! video/x-raw,width=640,height=480,framerate=15/1,format=I420 \
+             ! tee name=t \
+             t. ! queue max-size-buffers=2 leaky=downstream \
+                ! x264enc tune=zerolatency speed-preset=ultrafast bitrate=700 key-int-max=30 threads=1 aud=true \
+                ! video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au \
+                ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! fdsink fd=1 sync=false \
+             t. ! queue max-size-buffers=2 leaky=downstream ! videoflip method=horizontal-flip ! videoscale \
+                ! video/x-raw,width={PROPIO_W},height={PROPIO_H} ! videoconvert ! video/x-raw,format=RGBA \
+                ! tcpclientsink host=127.0.0.1 port={puerto} sync=false"
+        )
+    }
+}
+
+/// Lanza `gst-launch-1.0` con `fuente` y conecta su H.264 al canal de salida actual ([`SALIDA`], el
+/// mismo que ya tiene la librería) y su vista a [`PROPIO`]. Mata el proceso anterior. Cada proceso
+/// nuevo empieza con SPS/PPS + cuadro clave (IDR), así el otro puede decodificar desde el cambio.
+/// Con `esperar`, comprueba 1,5 s que no se cierre enseguida (fuente inexistente o sin permiso).
+fn lanzar(fuente: &[String], pantalla: bool, esperar: bool) -> Result<(), String> {
+    let tx = SALIDA.lock().unwrap().clone().ok_or("el video no está encendido")?;
     matar(&CAMARA);
-    // Vista propia: GStreamer se conecta a este puerto local y manda RGBA.
-    let oyente = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("vista de cámara: {e}"))?;
+    // Los hilos del proceso anterior dejan de publicar.
+    let generacion = GENERACION.fetch_add(1, Ordering::Relaxed) + 1;
+    *PROPIO.lock().unwrap() = None;
+    let oyente = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("vista propia: {e}"))?;
     let puerto = oyente.local_addr().map_err(|e| e.to_string())?.port();
 
     let mut args: Vec<String> = vec!["-q".into()];
-    args.extend(fuente_camara());
-    let resto = format!(
-        "! videoconvert ! videoscale ! videorate ! video/x-raw,width=640,height=480,framerate=15/1,format=I420 \
-         ! tee name=t \
-         t. ! queue max-size-buffers=2 leaky=downstream \
-            ! x264enc tune=zerolatency speed-preset=ultrafast bitrate=700 key-int-max=30 threads=1 aud=true \
-            ! video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au \
-            ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! fdsink fd=1 sync=false \
-         t. ! queue max-size-buffers=2 leaky=downstream ! videoflip method=horizontal-flip ! videoscale \
-            ! video/x-raw,width={PROPIO_W},height={PROPIO_H} ! videoconvert ! video/x-raw,format=RGBA \
-            ! tcpclientsink host=127.0.0.1 port={puerto} sync=false"
-    );
-    args.extend(resto.split_whitespace().map(String::from));
+    args.extend(fuente.iter().cloned());
+    args.extend(tuberia(pantalla, puerto).split_whitespace().map(String::from));
+    let que = if pantalla { "la pantalla" } else { "la cámara" };
     let mut hijo = crate::sistema::programa("gst-launch-1.0")
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("no se pudo abrir la cámara (gst-launch-1.0): {e}"))?;
-    let salida = hijo.stdout.take().ok_or("sin salida de la cámara")?;
-    *CAMARA.lock().unwrap() = Some(hijo);
-
-    let (tx, rx) = async_channel::bounded::<Vec<u8>>(4);
-    std::thread::spawn(move || partir_access_units(salida, tx));
-
-    std::thread::spawn(move || {
-        let Ok((mut con, _)) = oyente.accept() else { return };
-        let tam = PROPIO_W * PROPIO_H * 4;
-        let mut n = 0u64;
-        loop {
-            let mut buf = vec![0u8; tam];
-            if con.read_exact(&mut buf).is_err() {
-                break;
+        .map_err(|e| format!("no se pudo abrir {que} (gst-launch-1.0): {e}"))?;
+    if esperar {
+        let limite = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < limite {
+            if let Ok(Some(st)) = hijo.try_wait() {
+                return Err(format!("{} no arrancó ({st})", fuente.first().map(String::as_str).unwrap_or("?")));
             }
-            n += 1;
-            *PROPIO.lock().unwrap() = Some(Cuadro { rgba: std::sync::Arc::new(buf), w: PROPIO_W, h: PROPIO_H, n, llegada: Instant::now() });
-            estado::redibujar();
+            std::thread::sleep(Duration::from_millis(100));
         }
-    });
-    log::info!("cámara encendida");
+    }
+    let salida = hijo.stdout.take().ok_or("sin salida de video")?;
+    *CAMARA.lock().unwrap() = Some(hijo);
+    EN_PANTALLA.store(pantalla, Ordering::Relaxed);
+
+    std::thread::spawn(move || partir_access_units(salida, tx, generacion));
+    let (w, h) = if pantalla { (VISTA_PANTALLA_W, VISTA_PANTALLA_H) } else { (PROPIO_W, PROPIO_H) };
+    std::thread::spawn(move || leer_vista(oyente, w, h, generacion));
+    Ok(())
+}
+
+/// Recibe la vista propia (RGBA `w`x`h`) por TCP local hasta que el proceso cambie o se cierre.
+fn leer_vista(oyente: TcpListener, w: usize, h: usize, generacion: u64) {
+    // Espera la conexión con límite (si gst-launch falla, no deja el hilo colgado para siempre).
+    let _ = oyente.set_nonblocking(true);
+    let limite = Instant::now() + Duration::from_secs(15);
+    let mut con = loop {
+        match oyente.accept() {
+            Ok((c, _)) => break c,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() > limite || GENERACION.load(Ordering::Relaxed) != generacion {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return,
+        }
+    };
+    let _ = con.set_nonblocking(false);
+    let tam = w * h * 4;
+    let mut n = 0u64;
+    loop {
+        let mut buf = vec![0u8; tam];
+        if con.read_exact(&mut buf).is_err() || GENERACION.load(Ordering::Relaxed) != generacion {
+            break;
+        }
+        n += 1;
+        *PROPIO.lock().unwrap() = Some(Cuadro { rgba: std::sync::Arc::new(buf), w, h, n, llegada: Instant::now() });
+        estado::redibujar();
+    }
+}
+
+/// Prueba las fuentes de pantalla del sistema hasta que una arranque.
+fn lanzar_pantalla() -> Result<(), String> {
+    let mut ultimo = String::from("sin fuentes");
+    for f in fuentes_pantalla()? {
+        match lanzar(&f, true, true) {
+            Ok(()) => {
+                log::info!("compartiendo pantalla con {}", f.first().map(String::as_str).unwrap_or("?"));
+                return Ok(());
+            }
+            Err(e) => {
+                log::warn!("compartir pantalla: {e}");
+                ultimo = e;
+            }
+        }
+    }
+    Err(format!("No se pudo capturar la pantalla: {ultimo}"))
+}
+
+/// Enciende la cámara. Devuelve el canal de cuadros H.264 (uno por item) para la librería.
+pub fn abrir_camara() -> Result<async_channel::Receiver<Vec<u8>>, String> {
+    abrir_fuente(false)
+}
+
+/// Enciende el video con la cámara (`pantalla = false`) o con la pantalla. Crea un canal NUEVO para
+/// la librería (para `start_video` / `resume_video` / `accept_video` / `.video(..)`). Bloquea hasta
+/// 1,5 s por fuente si es la pantalla: llamarla fuera del hilo async.
+pub fn abrir_fuente(pantalla: bool) -> Result<async_channel::Receiver<Vec<u8>>, String> {
+    matar(&CAMARA);
+    let (tx, rx) = async_channel::bounded::<Vec<u8>>(4);
+    *SALIDA.lock().unwrap() = Some(tx);
+    let res = if pantalla { lanzar_pantalla() } else { lanzar(&fuente_camara(), false, false) };
+    if let Err(e) = res {
+        *SALIDA.lock().unwrap() = None;
+        EN_PANTALLA.store(false, Ordering::Relaxed);
+        return Err(e);
+    }
+    log::info!("{} encendida", if pantalla { "pantalla" } else { "cámara" });
     Ok(rx)
+}
+
+/// Cambia la fuente del video que YA se está mandando (cámara ⇄ pantalla) sin tocar la llamada:
+/// mismo canal hacia la librería, solo se relanza GStreamer (el proceso nuevo empieza con cuadro
+/// clave). Si la pantalla no arranca, vuelve a la cámara y devuelve el error. Bloquea (hasta
+/// 1,5 s por fuente de pantalla): llamarla fuera del hilo async.
+pub fn cambiar_fuente(pantalla: bool) -> Result<(), String> {
+    let vivo = SALIDA.lock().unwrap().as_ref().is_some_and(|t| !t.is_closed());
+    if !vivo {
+        return Err("el video no está encendido".into());
+    }
+    if pantalla {
+        if let Err(e) = lanzar_pantalla() {
+            // Que la llamada no se quede sin video.
+            let _ = lanzar(&fuente_camara(), false, false);
+            return Err(e);
+        }
+        Ok(())
+    } else {
+        lanzar(&fuente_camara(), false, false)?;
+        log::info!("de vuelta a la cámara");
+        Ok(())
+    }
+}
+
+/// ¿El video que mando es la pantalla?
+pub fn compartiendo_pantalla() -> bool {
+    EN_PANTALLA.load(Ordering::Relaxed) && camara_encendida()
 }
 
 /// Solo vista de la cámara (para "Cámara" del menú de adjuntar: tomar una foto). 640x480, en espejo.
@@ -223,14 +406,19 @@ pub fn guardar_foto() -> Result<std::path::PathBuf, String> {
 }
 
 pub fn cerrar_camara() {
+    GENERACION.fetch_add(1, Ordering::Relaxed);
     matar(&CAMARA);
+    // Sin el último emisor el canal se cierra y la librería suelta la fuente.
+    *SALIDA.lock().unwrap() = None;
+    EN_PANTALLA.store(false, Ordering::Relaxed);
     *PROPIO.lock().unwrap() = None;
     estado::redibujar();
 }
 
 /// Lee el flujo Annex-B de x264 y manda un access unit por item (se corta en cada AUD, NAL 9).
-/// Se quitan los AUD y SEI; quedan SPS/PPS/IDR/slices.
-fn partir_access_units(mut salida: impl Read, tx: async_channel::Sender<Vec<u8>>) {
+/// Se quitan los AUD y SEI; quedan SPS/PPS/IDR/slices. Si la fuente cambió (`generacion` vieja),
+/// deja de publicar para no mezclar cuadros de la cámara con los de la pantalla.
+fn partir_access_units(mut salida: impl Read, tx: async_channel::Sender<Vec<u8>>, generacion: u64) {
     let mut buf: Vec<u8> = Vec::with_capacity(256 * 1024);
     let mut au: Vec<u8> = Vec::new();
     let mut tmp = vec![0u8; 64 * 1024];
@@ -256,7 +444,7 @@ fn partir_access_units(mut salida: impl Read, tx: async_channel::Sender<Vec<u8>>
                 9 => {
                     if !au.is_empty() {
                         let listo = std::mem::take(&mut au);
-                        if tx.is_closed() {
+                        if tx.is_closed() || GENERACION.load(Ordering::Relaxed) != generacion {
                             return;
                         }
                         let _ = tx.try_send(listo);
@@ -272,9 +460,7 @@ fn partir_access_units(mut salida: impl Read, tx: async_channel::Sender<Vec<u8>>
         let ultimo = inicios.last().unwrap().0;
         buf.drain(..ultimo);
     }
-    if !au.is_empty() {
-        let _ = tx.try_send(au);
-    }
+    // El último access unit queda a medias al matar el proceso: no se manda.
 }
 
 /// Posiciones de los códigos de inicio (00 00 01 o 00 00 00 01): (posición, largo del código).
@@ -390,7 +576,10 @@ fn arrancar_decodificador(w: usize, h: usize) -> Option<std::process::ChildStdin
 
 /// Apaga todo (al terminar la llamada).
 pub fn cerrar_todo() {
+    GENERACION.fetch_add(1, Ordering::Relaxed);
     matar(&CAMARA);
+    *SALIDA.lock().unwrap() = None;
+    EN_PANTALLA.store(false, Ordering::Relaxed);
     *PANTALLA.lock().unwrap() = None;
     matar(&DECODIFICADOR);
     *REMOTO.lock().unwrap() = None;
@@ -551,7 +740,9 @@ mod pruebas {
 pub fn prueba_espejo(estado: estado::Compartido) {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(4));
-        let cam = match abrir_camara() {
+        // WHATSAPP_PRUEBA_VIDEO=pantalla: igual, pero mandando la pantalla.
+        let con_pantalla = std::env::var("WHATSAPP_PRUEBA_VIDEO").is_ok_and(|v| v == "pantalla");
+        let cam = match abrir_fuente(con_pantalla) {
             Ok(c) => c,
             Err(e) => {
                 log::warn!("prueba de video: {e}");
@@ -565,7 +756,8 @@ pub fn prueba_espejo(estado: estado::Compartido) {
             e.llamada = Some(estado::EstadoLlamada {
                 jid,
                 video: true,
-                camara: true,
+                camara: !con_pantalla,
+                compartiendo: con_pantalla,
                 video_remoto: true,
                 inicio: Some(std::time::Instant::now()),
                 ..Default::default()

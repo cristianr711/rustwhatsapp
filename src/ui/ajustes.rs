@@ -124,7 +124,7 @@ impl Default for AjustesLocales {
             ortografia: true,
             emojis_texto: true,
             enter_envia: true,
-            notif_mostrar: [false; 3],
+            notif_mostrar: [true; 3],
             notif_reacciones: [false; 3],
             notif_sonido: [true; 3],
             llamadas_silencio_hasta: 0,
@@ -2918,13 +2918,7 @@ fn pant_notificaciones(app: &mut App, ui: &mut Ui, ctx: &egui::Context, l: &mut 
         ui.painter().text(pos2(ext.left() + 30.0, ext.center().y), Align2::LEFT_CENTER, "Enviar notificación de prueba", fuente(16.0), TEXTO());
         let b = Rect::from_min_size(pos2(ext.right() - 30.0 - 84.0, ext.center().y - 18.0), vec2(84.0, 36.0));
         if pildora(ui, b, "aj2-notif-prueba", FONDO(), "Enviar", negrita(14.0), VERDE(), Some(BORDE)).clicked() {
-            let ok = std::process::Command::new("notify-send")
-                .args(["--app-name=WhatsApp", "WhatsApp", "Esta es una notificación de prueba."])
-                .spawn()
-                .is_ok();
-            if !ok {
-                aviso(app, "No se pudo mostrar la notificación (falta notify-send)");
-            }
+            crate::notificaciones::prueba();
         }
         nota(
             app,

@@ -12,6 +12,7 @@
 
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,9 @@ static ENTRANTE: Mutex<Option<IncomingCall>> = Mutex::new(None);
 static ACTUAL: Mutex<Option<CallHandle>> = Mutex::new(None);
 /// Petición del otro para pasar a videollamada (se acepta al encender la cámara).
 static PETICION_VIDEO: Mutex<Option<VideoUpgradeToken>> = Mutex::new(None);
+/// El video se encendió solo para compartir pantalla (la cámara estaba apagada): al dejar de
+/// compartir se apaga el video en vez de volver a la cámara.
+static VIDEO_SOLO_PANTALLA: AtomicBool = AtomicBool::new(false);
 /// Procesos de micrófono y altavoz de la llamada en curso.
 static AUDIO: Mutex<Option<Audio>> = Mutex::new(None);
 
@@ -125,10 +129,14 @@ fn vigilar(handle: CallHandle, estado: Compartido) {
     if let Some(mut eventos) = handle.take_events() {
         let motivo = motivo.clone();
         let estado_ev = estado.clone();
+        let h_ev = handle.clone();
         tokio::spawn(async move {
             while let Ok(ev) = eventos.recv().await {
                 if let CallEvent::PeerVideoStateChanged { state, upgrade_token, orientation, .. } = &ev {
                     log::info!("llamada: video del otro → {state:?} (orientación {orientation:?})");
+                    // El otro no aceptó el video que pedí para compartir pantalla: se deja de compartir.
+                    let parar_pantalla = {
+                    let mut parar_pantalla = false;
                     let mut e = estado_ev.lock().unwrap();
                     if let Some(l) = e.llamada.as_mut() {
                         match state {
@@ -136,8 +144,8 @@ fn vigilar(handle: CallHandle, estado: Compartido) {
                                 if let Some(t) = upgrade_token {
                                     *PETICION_VIDEO.lock().unwrap() = Some(*t);
                                 }
-                                if l.camara {
-                                    // Ya tengo la cámara encendida: se acepta solo.
+                                if l.camara || l.compartiendo {
+                                    // Ya mando video (cámara o pantalla): se acepta solo.
                                     l.peticion_video = false;
                                 } else {
                                     l.peticion_video = true;
@@ -160,12 +168,22 @@ fn vigilar(handle: CallHandle, estado: Compartido) {
                                 crate::videollamada::olvidar_remoto();
                             }
                             VideoState::UpgradeReject | VideoState::UpgradeRejectByTimeout => {
+                                if l.compartiendo && VIDEO_SOLO_PANTALLA.load(Ordering::Relaxed) {
+                                    l.compartiendo = false;
+                                    parar_pantalla = true;
+                                }
                                 e.aviso = Some("No aceptó la videollamada".into());
                             }
                             _ => {}
                         }
                     }
-                    drop(e);
+                    parar_pantalla
+                    };
+                    if parar_pantalla && VIDEO_SOLO_PANTALLA.swap(false, Ordering::Relaxed) {
+                        crate::videollamada::cerrar_camara();
+                        let _ = h_ev.stop_screen_share().await;
+                        let _ = h_ev.stop_video().await;
+                    }
                     estado::redibujar();
                     continue;
                 }
@@ -219,6 +237,7 @@ fn vigilar(handle: CallHandle, estado: Compartido) {
         log::info!("llamada terminada: fase={:?} stats={:?}", handle.phase(), handle.media_stats());
         cerrar_audio();
         crate::videollamada::cerrar_todo();
+        VIDEO_SOLO_PANTALLA.store(false, Ordering::Relaxed);
         *PETICION_VIDEO.lock().unwrap() = None;
         *ACTUAL.lock().unwrap() = None;
         let fin = estado.lock().unwrap().llamada.as_ref().map(|l| (l.jid.clone(), l.entrante, l.video, l.inicio));
@@ -392,25 +411,71 @@ fn avisar(estado: &Compartido, texto: String) {
     estado::redibujar();
 }
 
+/// Ejecuta trabajo que bloquea (lanzar GStreamer y esperar que arranque) fuera del hilo async.
+async fn en_hilo<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| format!("{e}"))?
+}
+
+/// Conecta a la llamada una fuente de video ya abierta (cámara o pantalla): si el otro pidió
+/// videollamada se acepta; si la llamada ya es de video (yo la apagué, o el otro tiene la suya
+/// encendida) se reanuda; si es de voz, se pide pasar a video.
+async fn conectar_video(h: &CallHandle, fuente: async_channel::Receiver<Vec<u8>>) -> Result<(), String> {
+    let pantalla = crate::videollamada::pantalla();
+    let peticion = PETICION_VIDEO.lock().unwrap().take();
+    let (yo, otro) = h.video_states().unwrap_or((VideoState::Disabled, VideoState::Disabled));
+    log::info!("llamada: encender video (yo={yo:?}, otro={otro:?}, petición={})", peticion.is_some());
+    let res = match peticion {
+        Some(t) => h.accept_video(t, fuente, pantalla).await,
+        None if yo == VideoState::Stopped || otro == VideoState::Enabled => h.resume_video(fuente, pantalla).await,
+        None => h.start_video(fuente, pantalla).await,
+    };
+    res.map_err(|e| format!("{e}"))
+}
+
+/// Apaga el video que mando (cámara o pantalla) y deja de compartir.
+async fn apagar_video(h: &CallHandle, estado: &Compartido) {
+    VIDEO_SOLO_PANTALLA.store(false, Ordering::Relaxed);
+    crate::videollamada::cerrar_camara();
+    let _ = h.stop_video().await;
+    if let Some(l) = estado.lock().unwrap().llamada.as_mut() {
+        l.camara = false;
+        l.compartiendo = false;
+    }
+    estado::redibujar();
+}
+
 /// Encender / apagar mi cámara durante la llamada. Si el otro pidió videollamada, encenderla la acepta.
+/// Si estoy compartiendo pantalla: encender la cámara reemplaza a la pantalla; apagarla apaga el video.
 pub async fn camara(estado: Compartido, encender: bool) -> Result<(), String> {
     let Some(h) = ACTUAL.lock().unwrap().clone() else { return Err("no hay llamada en curso".into()) };
+    let compartiendo = estado.lock().unwrap().llamada.as_ref().is_some_and(|l| l.compartiendo);
+    if compartiendo {
+        if let Err(e) = h.stop_screen_share().await {
+            log::info!("llamada: stop_screen_share: {e}");
+        }
+        if !encender {
+            apagar_video(&h, &estado).await;
+            log::info!("llamada: video apagado (estaba compartiendo pantalla)");
+            return Ok(());
+        }
+        // Mismo canal de video: solo se cambia la fuente de la pantalla a la cámara.
+        if let Err(e) = en_hilo(|| crate::videollamada::cambiar_fuente(false)).await {
+            apagar_video(&h, &estado).await;
+            return Err(e);
+        }
+        VIDEO_SOLO_PANTALLA.store(false, Ordering::Relaxed);
+        if let Some(l) = estado.lock().unwrap().llamada.as_mut() {
+            l.camara = true;
+            l.compartiendo = false;
+        }
+        estado::redibujar();
+        return Ok(());
+    }
     if encender {
         let cam = crate::videollamada::abrir_camara()?;
-        let pantalla = crate::videollamada::pantalla();
-        let peticion = PETICION_VIDEO.lock().unwrap().take();
-        // Si la llamada ya es de video (yo la apagué, o el otro tiene la suya encendida) se reanuda;
-        // si es de voz, se pide pasar a video.
-        let (yo, otro) = h.video_states().unwrap_or((VideoState::Disabled, VideoState::Disabled));
-        log::info!("llamada: encender cámara (yo={yo:?}, otro={otro:?}, petición={})", peticion.is_some());
-        let res = match peticion {
-            Some(t) => h.accept_video(t, cam, pantalla).await,
-            None if yo == VideoState::Stopped || otro == VideoState::Enabled => h.resume_video(cam, pantalla).await,
-            None => h.start_video(cam, pantalla).await,
-        };
-        if let Err(e) = res {
+        if let Err(e) = conectar_video(&h, cam).await {
             crate::videollamada::cerrar_camara();
-            return Err(format!("{e}"));
+            return Err(e);
         }
         log::info!("llamada: cámara encendida");
     } else {
@@ -423,6 +488,60 @@ pub async fn camara(estado: Compartido, encender: bool) -> Result<(), String> {
         if encender {
             l.peticion_video = false;
         }
+    }
+    estado::redibujar();
+    Ok(())
+}
+
+/// Compartir mi pantalla en la llamada (`on`) o dejar de compartir.
+///
+/// La pantalla sale por el MISMO canal de video que la cámara: si la cámara está encendida solo se
+/// cambia la fuente de GStreamer (sin renegociar nada); si la llamada es de voz o la cámara está
+/// apagada, se enciende el video directamente con la pantalla (start/resume/accept_video).
+/// `start_screen_share` / `stop_screen_share` de la librería solo existen para llamadas de GRUPO
+/// (en 1:1 devuelven "call is not an active group call"): se llaman y su error se ignora.
+pub async fn compartir_pantalla(estado: Compartido, on: bool) -> Result<(), String> {
+    let Some(h) = ACTUAL.lock().unwrap().clone() else { return Err("no hay llamada en curso".into()) };
+    let (camara, compartiendo) =
+        estado.lock().unwrap().llamada.as_ref().map(|l| (l.camara, l.compartiendo)).unwrap_or((false, false));
+    if on == compartiendo {
+        return Ok(());
+    }
+    if on {
+        if camara && crate::videollamada::camara_encendida() {
+            en_hilo(|| crate::videollamada::cambiar_fuente(true)).await?;
+            VIDEO_SOLO_PANTALLA.store(false, Ordering::Relaxed);
+        } else {
+            let fuente = en_hilo(|| crate::videollamada::abrir_fuente(true)).await?;
+            if let Err(e) = conectar_video(&h, fuente).await {
+                crate::videollamada::cerrar_camara();
+                return Err(e);
+            }
+            VIDEO_SOLO_PANTALLA.store(true, Ordering::Relaxed);
+        }
+        if let Err(e) = h.start_screen_share(None).await {
+            log::info!("llamada: start_screen_share (solo grupos): {e}");
+        }
+        if let Some(l) = estado.lock().unwrap().llamada.as_mut() {
+            l.compartiendo = true;
+            l.peticion_video = false;
+        }
+        log::info!("llamada: compartiendo pantalla");
+    } else {
+        if let Err(e) = h.stop_screen_share().await {
+            log::info!("llamada: stop_screen_share (solo grupos): {e}");
+        }
+        if VIDEO_SOLO_PANTALLA.swap(false, Ordering::Relaxed) {
+            // Era una llamada sin cámara: se apaga el video.
+            apagar_video(&h, &estado).await;
+        } else if let Err(e) = en_hilo(|| crate::videollamada::cambiar_fuente(false)).await {
+            apagar_video(&h, &estado).await;
+            return Err(format!("No se pudo volver a la cámara: {e}"));
+        }
+        if let Some(l) = estado.lock().unwrap().llamada.as_mut() {
+            l.compartiendo = false;
+        }
+        log::info!("llamada: dejó de compartir pantalla");
     }
     estado::redibujar();
     Ok(())

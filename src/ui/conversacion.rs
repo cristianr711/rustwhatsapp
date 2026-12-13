@@ -243,6 +243,10 @@ fn id_resaltado() -> Id {
 fn id_tecleo() -> Id {
     Id::new("conversacion_tecleo")
 }
+/// Chat en el que se está grabando la nota de voz.
+fn id_grabacion_chat() -> Id {
+    Id::new("conversacion_grabacion_chat")
+}
 fn id_ultimo_chat() -> Id {
     Id::new("conversacion_ultimo_chat")
 }
@@ -714,7 +718,9 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
     // Esc cierra lo que esté abierto (si no hay visor, diálogo ni menú de egui encima).
     let esc = ctx.input(|i| i.key_pressed(Key::Escape));
     if esc && !modal && app.visor.is_none() && !egui::Popup::is_any_open(&ctx) {
-        if leer::<Option<MenuMsg>>(&ctx, id_menu_msg()).flatten().is_some() {
+        if crate::grabadora::grabando() {
+            crate::grabadora::cancelar();
+        } else if leer::<Option<MenuMsg>>(&ctx, id_menu_msg()).flatten().is_some() {
             cerrar_menu_msg(&ctx);
         } else if app.panel_emojis || app.menu_adjuntar {
             app.panel_emojis = false;
@@ -798,6 +804,7 @@ fn al_abrir(app: &mut App, ctx: &egui::Context, id: &str, ahora: f64) -> f64 {
     }
     dejar_de_escribir(app, ctx);
     terminar_edicion(app, ctx);
+    crate::grabadora::cancelar();
     guardar(ctx, id_ultimo_chat(), (id.to_string(), ahora));
     cerrar_menu_msg(ctx);
     salir_seleccion(ctx);
@@ -809,6 +816,7 @@ fn al_abrir(app: &mut App, ctx: &egui::Context, id: &str, ahora: f64) -> f64 {
 
 /// Cierra el chat abierto ("Cerrar chat").
 fn cerrar_chat(app: &mut App, ctx: &egui::Context) {
+    crate::grabadora::cancelar();
     dejar_de_escribir(app, ctx);
     terminar_edicion(app, ctx);
     app.estado.lock().unwrap().abierto = None;
@@ -1614,7 +1622,7 @@ fn mensaje(app: &mut App, ui: &mut Ui, m: &Mensaje, i: usize, primero: bool, v: 
     let lado_izq = if seleccionando { v.lado.max(64.0) } else { v.lado };
     let es_sticker = !m.eliminado && m.media.as_ref().is_some_and(|x| x.tipo == TipoMedia::Sticker);
     // Mensajes de solo 1-3 emojis: grandes y sin burbuja (como WhatsApp).
-    let emojis = if es_sticker || m.eliminado || m.media.is_some() || m.cita.is_some() || m.enlace.is_some() || m.reenviado > 0 {
+    let emojis = if es_sticker || m.eliminado || m.media.is_some() || m.cita.is_some() || m.enlace.is_some() || m.reenviado > 0 || m.encuesta.is_some() {
         None
     } else {
         galley_emojis(ui, m)
@@ -2061,6 +2069,8 @@ struct Plan {
     enlace: Option<(TarjetaEnlace, f32)>,
     media: Option<(Vec2, f32)>,
     texto: Option<(Arc<Galley>, f32)>,
+    /// Encuesta: (arriba, ancho, alto, y de la hora), relativo a la burbuja.
+    encuesta: Option<(f32, f32, f32, f32)>,
 }
 
 /// "Editado 3:25 p. m." o solo la hora.
@@ -2162,8 +2172,19 @@ fn medir(app: &mut App, ui: &Ui, m: &Mensaje, d: &DatosChat, primero: bool, max_
         bloque = Some((t, top));
     }
 
+    // Encuesta (pregunta, opciones, barras y "Ver votos").
+    let mut encuesta = None;
+    if let Some(enc) = m.encuesta.as_ref().filter(|_| !m.eliminado) {
+        let w = super::encuesta::ancho(max_b - 6.0);
+        let (alto_e, y_hora) = super::encuesta::medir(ui, enc, w);
+        let top = y + if cita.is_some() || cabecera { 3.0 } else { 2.0 };
+        ancho = ancho.max(w + 6.0);
+        y = top + alto_e;
+        encuesta = Some((top, w, alto_e, y_hora));
+    }
+
     // Texto (o pie de foto) y posición de la hora.
-    let hay_texto = m.eliminado || !m.texto.trim().is_empty() || media.is_none();
+    let hay_texto = m.eliminado || (encuesta.is_none() && (!m.texto.trim().is_empty() || media.is_none()));
     let mut texto = None;
     let alto;
     let meta_y;
@@ -2199,6 +2220,9 @@ fn medir(app: &mut App, ui: &Ui, m: &Mensaje, d: &DatosChat, primero: bool, max_
             meta_y = alto - 5.0;
         }
         texto = Some((g, top));
+    } else if let Some((top, _, alto_e, y_hora)) = encuesta {
+        alto = top + alto_e + 3.0;
+        meta_y = top + y_hora;
     } else if visual {
         alto = y + 3.0;
         meta_y = alto - 9.0;
@@ -2214,7 +2238,7 @@ fn medir(app: &mut App, ui: &Ui, m: &Mensaje, d: &DatosChat, primero: bool, max_
         _ => ancho.min(max_b),
     };
     let meta = vec2(ancho - if sobre { 11.0 } else { 8.0 }, meta_y);
-    Plan { ancho, alto, hora, meta, meta_ancho, meta_sobre_foto: sobre, nombre, reenviado, cita, enlace, media: bloque, texto }
+    Plan { ancho, alto, hora, meta, meta_ancho, meta_sobre_foto: sobre, nombre, reenviado, cita, enlace, media: bloque, texto, encuesta }
 }
 
 /// Pinta la burbuja ya medida. Devuelve la respuesta del bloque multimedia, si lo hay.
@@ -2283,6 +2307,10 @@ fn pintar_burbuja(
             TipoMedia::NotaVoz | TipoMedia::Audio => pintar_audio(app, ui, m, md, rm, d),
             TipoMedia::Documento | TipoMedia::Sticker => pintar_documento(ui, m, md, rm, d, acciones),
         });
+    }
+    if let (Some(enc), Some((top, w, alto_e, _))) = (m.encuesta.as_ref().filter(|_| !m.eliminado), plan.encuesta) {
+        let re = Rect::from_min_size(b.min + vec2(3.0, top), vec2(w, alto_e));
+        super::encuesta::pintar(app, ui, re, &d.id, &d.yo, m, enc, if m.de_mi { d.burbuja_mia } else { BURBUJA_OTRO() });
     }
     if let Some((g, y)) = &plan.texto {
         p.galley(b.min + vec2(9.0, *y), g.clone(), TEXTO());
@@ -2813,6 +2841,25 @@ fn barra_escribir(app: &mut App, ui: &mut Ui, r: Rect, d: &DatosChat, edicion: O
         }
     }
 
+    // Errores de la grabadora (sin micrófono, sin GStreamer…).
+    if let Some(err) = crate::grabadora::error() {
+        avisar(app, &err);
+    }
+    // Grabando una nota de voz: la fila cambia a la barra de grabación.
+    if edicion.is_none() {
+        if let Some((dur, niveles)) = crate::grabadora::estado() {
+            let chat_grab: Option<String> = leer(&ctx, id_grabacion_chat());
+            if chat_grab.as_deref() == Some(d.id.as_str()) {
+                app.menu_adjuntar = false;
+                app.panel_emojis = false;
+                barra_grabacion(app, ui, fila, d, dur, &niveles, ahora);
+                return (pild, Rect::NOTHING, Rect::NOTHING);
+            }
+            // Grabación de otro chat (no debería pasar): se descarta.
+            crate::grabadora::cancelar();
+        }
+    }
+
     // Clip (adjuntar) y emojis.
     let c_clip = pos2(pild.left() + 26.0, fila.center().y);
     let c_emoji = pos2(pild.left() + 66.0, fila.center().y);
@@ -2872,7 +2919,15 @@ fn barra_escribir(app: &mut App, ui: &mut Ui, r: Rect, d: &DatosChat, edicion: O
     if edicion.is_none() && app.entrada.trim().is_empty() {
         let mic = boton_icono(ui, c_der, 20.0, "microfono", |p, c, _| iconos::microfono(p, c, 24.0, TEXTO()));
         if mic.on_hover_text("Mensaje de voz").clicked() {
-            avisar(app, "Grabar notas de voz todavía no está disponible en este cliente");
+            match crate::grabadora::empezar() {
+                Ok(()) => {
+                    guardar(&ctx, id_grabacion_chat(), d.id.clone());
+                    app.menu_adjuntar = false;
+                    app.panel_emojis = false;
+                    dejar_de_escribir(app, &ctx);
+                }
+                Err(err) => avisar(app, &err),
+            }
         }
     } else {
         let rb = Rect::from_center_size(c_der, Vec2::splat(40.0));
@@ -2908,6 +2963,114 @@ fn barra_escribir(app: &mut App, ui: &mut Ui, r: Rect, d: &DatosChat, edicion: O
         }
     }
     (pild, r_clip.rect, r_emoji.rect)
+}
+
+/// Barra de grabación de nota de voz (como WhatsApp Web): papelera (cancelar), punto rojo
+/// parpadeante con el contador, ondas en vivo que se desplazan, pausa/reanudar y enviar.
+fn barra_grabacion(app: &mut App, ui: &mut Ui, fila: Rect, d: &DatosChat, dur: Duration, niveles: &[f32], ahora: f64) {
+    let p = ui.painter().clone();
+    let pausado = crate::grabadora::pausado();
+    let y = fila.center().y;
+
+    // Papelera: descarta la grabación (roja al pasar el ratón).
+    let c_basura = pos2(fila.left() + 26.0, y);
+    let rb = ui
+        .interact(Rect::from_center_size(c_basura, Vec2::splat(40.0)), ui.id().with("grabacion_cancelar"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Eliminar");
+    if rb.hovered() {
+        p.circle_filled(c_basura, 20.0, HOVER());
+    }
+    iconos::papelera(&p, c_basura, 22.0, if rb.hovered() { ROJO() } else { GRIS_ICONO() });
+    if rb.clicked() {
+        crate::grabadora::cancelar();
+        return;
+    }
+
+    // Punto rojo (parpadea mientras graba) y contador.
+    let c_punto = pos2(fila.left() + 62.0, y);
+    let visible = pausado || (ahora * 1.6).fract() < 0.6;
+    if visible {
+        p.circle_filled(c_punto, 5.0, if pausado { GRIS() } else { ROJO() });
+    }
+    let reloj = p.layout_no_wrap(mmss(dur.as_secs_f32()), fuente(15.0), TEXTO());
+    let ancho_reloj = reloj.size().x;
+    p.galley(pos2(c_punto.x + 12.0, y - reloj.size().y / 2.0), reloj, TEXTO());
+
+    // Botones de la derecha: enviar (verde) y pausa/reanudar.
+    let c_enviar = pos2(fila.right() - 26.0, y);
+    let c_pausa = pos2(fila.right() - 76.0, y);
+
+    // Ondas en vivo: barras de 2 px cada 4 px; la más nueva a la derecha.
+    let izq = c_punto.x + 12.0 + ancho_reloj + 16.0;
+    let der = c_pausa.x - 30.0;
+    if der - izq > 20.0 {
+        let paso = 4.0;
+        let n = ((der - izq) / paso).floor() as usize;
+        let alto_max = (fila.height() - 18.0).clamp(10.0, 26.0);
+        let color = if pausado { GRIS() } else { TEXTO() };
+        let tomados = &niveles[niveles.len().saturating_sub(n)..];
+        let vacias = n - tomados.len();
+        for i in 0..n {
+            let x = izq + i as f32 * paso + 1.0;
+            if i < vacias {
+                // Aún sin sonido: puntitos de relleno.
+                p.circle_filled(pos2(x, y), 1.0, GRIS());
+                continue;
+            }
+            let v = tomados[i - vacias];
+            let h = (3.0 + v * alto_max).min(alto_max);
+            p.rect_filled(Rect::from_center_size(pos2(x, y), vec2(2.0, h)), 1.0, color);
+        }
+    }
+
+    // Pausa / reanudar.
+    let rp = ui
+        .interact(Rect::from_center_size(c_pausa, Vec2::splat(40.0)), ui.id().with("grabacion_pausa"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if pausado { "Reanudar" } else { "Pausar" });
+    if rp.hovered() {
+        p.circle_filled(c_pausa, 20.0, HOVER());
+    }
+    if pausado {
+        iconos::microfono(&p, c_pausa, 24.0, ROJO());
+    } else {
+        p.circle_stroke(c_pausa, 13.0, Stroke::new(2.0, ROJO()));
+        iconos::pausa(&p, c_pausa, 14.0, ROJO());
+    }
+    if rp.clicked() {
+        crate::grabadora::pausar(!pausado);
+    }
+
+    // Enviar.
+    let re = ui
+        .interact(Rect::from_center_size(c_enviar, Vec2::splat(40.0)), ui.id().with("grabacion_enviar"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Enviar");
+    let verde = if re.hovered() { Color32::from_rgb(0x21, 0xe0, 0x7c) } else { VERDE() };
+    p.circle_filled(c_enviar, 20.0, verde);
+    iconos::enviar(&p, c_enviar, 20.0, FONDO());
+    if re.clicked() {
+        match crate::grabadora::terminar() {
+            Some(g) => {
+                let cita = app.respondiendo.take();
+                app.enviar(Comando::EnviarNotaVoz { chat: d.id.clone(), ruta: g.ruta, segundos: g.segundos, ondas: g.ondas, cita });
+                app.ir_al_final = true;
+            }
+            None => {
+                let msg = crate::grabadora::error().unwrap_or_else(|| "El mensaje de voz es demasiado corto".to_string());
+                avisar(app, &msg);
+            }
+        }
+        return;
+    }
+
+    // Mientras graba, el contador y las ondas avanzan solos.
+    if !pausado {
+        ui.ctx().request_repaint_after(Duration::from_millis(50));
+    } else {
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
+    }
 }
 
 /// Recuadro con barra de color, título y dos líneas de texto (p. ej. "Editar mensaje").

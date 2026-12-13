@@ -229,3 +229,87 @@ pub async fn crear_evento(
     let creado = client.events().create(jid, params).await.map_err(|e| format!("No se pudo crear el evento: {e}"))?;
     Ok(creado.send_result().message_id.to_string())
 }
+
+/// Nota de voz grabada con el micrófono (`grabadora.rs`): AudioMessage con `ptt = true`,
+/// duración y forma de onda, opcionalmente como respuesta a un mensaje. Agrega el mensaje
+/// propio al chat (o deja el aviso del error) y guarda el .ogg en la caché de medios para
+/// poder reproducirlo sin descargarlo. Borra la grabación temporal al terminar.
+pub async fn enviar_nota_voz(
+    client: &Arc<Client>,
+    estado: &estado::Compartido,
+    chat: &str,
+    ruta: &Path,
+    segundos: u32,
+    ondas: Vec<u8>,
+    cita: Option<estado::Cita>,
+) {
+    let res = subir_nota_voz(client, chat, ruta, segundos, ondas, cita.as_ref()).await;
+    let _ = std::fs::remove_file(ruta);
+    let mut e = estado.lock().unwrap();
+    match res {
+        Ok((id, m)) => {
+            let msg = estado::Mensaje {
+                id,
+                de_mi: true,
+                ts: chrono::Utc::now().timestamp(),
+                media: Some(m),
+                envio: 1,
+                cita,
+                ..Default::default()
+            };
+            e.agregar(chat, msg, false);
+        }
+        Err(err) => {
+            log::warn!("nota de voz: {err}");
+            e.aviso = Some(err);
+        }
+    }
+    drop(e);
+    estado::redibujar();
+}
+
+async fn subir_nota_voz(
+    client: &Arc<Client>,
+    chat: &str,
+    ruta: &Path,
+    segundos: u32,
+    ondas: Vec<u8>,
+    cita: Option<&estado::Cita>,
+) -> Result<(String, Media), String> {
+    const MIME: &str = "audio/ogg; codecs=opus";
+    let jid = jid_de(chat)?;
+    let bytes = std::fs::read(ruta).map_err(|e| format!("No se pudo leer la nota de voz: {e}"))?;
+    let s = client.upload(bytes.clone(), MediaType::Audio, UploadOptions::default()).await.map_err(|e| format!("No se pudo subir la nota de voz: {e}"))?;
+    let mut x = wa::message::AudioMessage::default();
+    x.url = Some(s.url.clone());
+    x.direct_path = Some(s.direct_path.clone());
+    x.media_key = Some(s.media_key.to_vec());
+    x.file_enc_sha256 = Some(s.file_enc_sha256.to_vec());
+    x.file_sha256 = Some(s.file_sha256.to_vec());
+    x.file_length = Some(s.file_length);
+    x.media_key_timestamp = Some(s.media_key_timestamp);
+    x.mimetype = Some(MIME.to_string());
+    x.seconds = Some(segundos);
+    x.ptt = Some(true);
+    if !ondas.is_empty() {
+        x.waveform = Some(ondas);
+    }
+    if let Some(c) = cita {
+        // Respuesta citando un mensaje (igual que los mensajes de texto en conexion::enviar).
+        let mut ctx = wa::ContextInfo::default();
+        ctx.stanza_id = Some(c.id.clone());
+        if !c.autor_jid.is_empty() {
+            ctx.participant = Some(c.autor_jid.clone());
+        }
+        ctx.quoted_message = MessageField::some(wa::Message::text(c.texto.clone()));
+        x.context_info = MessageField::some(ctx);
+    }
+    let mut msg = wa::Message::default();
+    msg.audio_message = MessageField::some(x);
+    let r = client.send_message(jid, msg).await.map_err(|e| format!("No se pudo enviar la nota de voz: {e}"))?;
+    let id = r.message_id.to_string();
+    let mut m = media_subida(TipoMedia::NotaVoz, &s, MIME, "nota de voz.ogg");
+    m.segundos = segundos;
+    let _ = std::fs::write(ruta_cache(&id, &m), &bytes);
+    Ok((id, m))
+}

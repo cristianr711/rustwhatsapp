@@ -101,6 +101,9 @@ pub struct Mensaje {
     /// Vista previa del enlace (título, descripción, miniatura).
     #[serde(default)]
     pub enlace: Option<Enlace>,
+    /// Encuesta (pregunta, opciones, votos y resultados).
+    #[serde(default)]
+    pub encuesta: Option<crate::encuestas::Encuesta>,
 }
 
 /// Vista previa de un enlace dentro de un mensaje.
@@ -381,6 +384,8 @@ pub struct EstadoLlamada {
     pub video_remoto: bool,
     /// El otro pidió pasar a videollamada (esperando que yo encienda la cámara).
     pub peticion_video: bool,
+    /// Estoy compartiendo mi pantalla (el video que mando es la pantalla).
+    pub compartiendo: bool,
 }
 
 pub struct Estado {

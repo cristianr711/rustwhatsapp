@@ -161,13 +161,16 @@ pub fn extraer(id: &str, msg: &wa::Message) -> Option<(String, Option<Media>)> {
     if let Some(c) = m.contact_message.as_option() {
         return Some((format!("👤 {}", c.display_name.clone().unwrap_or_else(|| "Contacto".into())), None));
     }
-    // Encuestas (todas las versiones) y eventos: se muestran como texto.
+    // Encuestas (todas las versiones): el texto es solo el resumen "📊 pregunta" (lista de
+    // chats, búsqueda, citas); la burbuja se dibuja con `Mensaje.encuesta` (ui/encuesta.rs).
     for p in [&m.poll_creation_message, &m.poll_creation_message_v2, &m.poll_creation_message_v3, &m.poll_creation_message_v5] {
         if let Some(p) = p.as_option() {
-            let ops: Vec<String> = p.options.iter().filter_map(|o| o.option_name.clone()).collect();
-            let multiple = p.selectable_options_count.unwrap_or(0) != 1;
-            return Some((texto_encuesta(p.name.as_deref().unwrap_or(""), &ops, multiple), None));
+            return Some((crate::encuestas::texto_corto(p.name.as_deref().unwrap_or("")), None));
         }
+    }
+    // Los votos (`poll_update_message`) no son mensajes visibles: los atiende encuestas.rs.
+    if m.poll_update_message.as_option().is_some() {
+        return None;
     }
     if let Some(ev) = m.event_message.as_option() {
         let lugar = ev.location.as_option().and_then(|l| l.name.clone());

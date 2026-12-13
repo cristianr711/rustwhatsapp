@@ -1,5 +1,6 @@
 //! Ventana de llamada (como la de WhatsApp Web): llamada entrante con Aceptar/Rechazar, y
-//! llamada en curso con cronómetro, silenciar micrófono, cámara y colgar. Lee `Estado::llamada`.
+//! llamada en curso con cronómetro, silenciar micrófono, cámara, compartir pantalla y colgar.
+//! Lee `Estado::llamada`.
 //! Con video (mi cámara o la del otro) la ventana crece: video del otro grande y el mío en una esquina.
 
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
@@ -42,13 +43,13 @@ pub fn ventana(app: &mut App, ctx: &egui::Context) {
     ctx.request_repaint_after(std::time::Duration::from_millis(500));
 
     let llega_video = crate::videollamada::cuadro_remoto().is_some_and(|c| c.llegada.elapsed() < std::time::Duration::from_millis(1500));
-    if !sonando && (llamada.camara || llamada.video_remoto || llega_video) {
+    if !sonando && (llamada.camara || llamada.compartiendo || llamada.video_remoto || llega_video) {
         ventana_video(app, ctx, &llamada, &nombre, &estado_txt);
         return;
     }
 
     let pantalla = ctx.content_rect();
-    let tam = vec2(340.0, 440.0);
+    let tam = vec2(420.0, 440.0);
     let pos = pos2(pantalla.center().x - tam.x / 2.0, pantalla.center().y - tam.y / 2.0);
     egui::Area::new(egui::Id::new("ventana_llamada"))
         .order(egui::Order::Tooltip)
@@ -94,16 +95,28 @@ pub fn ventana(app: &mut App, ctx: &egui::Context) {
                         let fondo_mic = if llamada.silenciado { Color32::WHITE } else { HOVER() };
                         let color_mic = if llamada.silenciado { Color32::BLACK } else { TEXTO() };
                         let silenciado = llamada.silenciado;
-                        if boton(ui, pos2(r.center().x - 100.0, y), fondo_mic, if silenciado { "Activar micrófono" } else { "Silenciar" }, "mic", move |p, c| {
+                        if boton(ui, pos2(r.center().x - 150.0, y), fondo_mic, if silenciado { "Activar micrófono" } else { "Silenciar" }, "mic", move |p, c| {
                             icono_mic(p, c, color_mic, silenciado)
                         }) {
                             app.enviar(Comando::SilenciarLlamada(!silenciado));
                         }
                         let fondo_cam = if llamada.peticion_video { VERDE_ACEPTAR } else { HOVER() };
-                        if boton(ui, pos2(r.center().x, y), fondo_cam, "Activar cámara", "camara", |p, c| icono_camara(p, c, TEXTO(), true)) {
+                        if boton(ui, pos2(r.center().x - 50.0, y), fondo_cam, "Activar cámara", "camara", |p, c| icono_camara(p, c, TEXTO(), true)) {
                             app.enviar(Comando::CamaraLlamada(true));
                         }
-                        if boton(ui, pos2(r.center().x + 100.0, y), ROJO_COLGAR, "Colgar", "colgar", |p, c| {
+                        let compartiendo = llamada.compartiendo;
+                        let (fondo_pan, color_pan) = if compartiendo { (VERDE_ACEPTAR, Color32::WHITE) } else { (HOVER(), TEXTO()) };
+                        if boton(
+                            ui,
+                            pos2(r.center().x + 50.0, y),
+                            fondo_pan,
+                            if compartiendo { "Dejar de compartir" } else { "Compartir pantalla" },
+                            "pantalla",
+                            move |p, c| icono_pantalla(p, c, color_pan),
+                        ) {
+                            app.enviar(Comando::CompartirPantalla(!compartiendo));
+                        }
+                        if boton(ui, pos2(r.center().x + 150.0, y), ROJO_COLGAR, "Colgar", "colgar", |p, c| {
                             iconos::llamada(p, c, 24.0, Color32::WHITE)
                         }) {
                             app.enviar(Comando::Colgar);
@@ -184,7 +197,7 @@ fn pintar_video(ui: &mut egui::Ui, zona: Rect, tex: &egui::TextureHandle, w: usi
 fn ventana_video(app: &mut App, ctx: &egui::Context, llamada: &crate::estado::EstadoLlamada, nombre: &str, estado_txt: &str) {
     ctx.request_repaint_after(std::time::Duration::from_millis(30));
     let pantalla = ctx.content_rect();
-    let tam = vec2((pantalla.width() - 40.0).clamp(360.0, 980.0), (pantalla.height() - 40.0).clamp(320.0, 700.0));
+    let tam = vec2((pantalla.width() - 40.0).clamp(460.0, 980.0), (pantalla.height() - 40.0).clamp(320.0, 700.0));
     let pos = pos2(pantalla.center().x - tam.x / 2.0, pantalla.center().y - tam.y / 2.0);
     egui::Area::new(egui::Id::new("ventana_videollamada"))
         .order(egui::Order::Tooltip)
@@ -226,9 +239,21 @@ fn ventana_video(app: &mut App, ctx: &egui::Context, llamada: &crate::estado::Es
                     p.text(pos2(r.left() + 22.0, r.top() + 44.0), Align2::LEFT_CENTER, estado_txt, fuente(13.0), Color32::from_gray(200));
                     p.text(pos2(r.right() - 22.0, r.top() + 22.0), Align2::RIGHT_CENTER, "🔒 Cifrado de extremo a extremo", fuente(12.0), Color32::from_gray(170));
 
-                    // Mi vista (esquina inferior derecha).
-                    if llamada.camara {
-                        let mini = Rect::from_min_size(pos2(r.right() - 16.0 - 200.0, r.bottom() - 124.0 - 150.0), vec2(200.0, 150.0));
+                    // Compartiendo: rótulo arriba, al centro.
+                    if llamada.compartiendo {
+                        let texto = "Estás compartiendo tu pantalla";
+                        let galeria = p.layout_no_wrap(texto.to_string(), negrita(13.5), Color32::WHITE);
+                        let ancho = galeria.size().x + 44.0;
+                        let pildora = Rect::from_center_size(pos2(r.center().x, r.top() + 90.0), vec2(ancho, 32.0));
+                        p.rect_filled(pildora, 16.0, VERDE_ACEPTAR.gamma_multiply(0.92));
+                        icono_pantalla(&p, pos2(pildora.left() + 20.0, pildora.center().y), Color32::WHITE);
+                        p.galley(pos2(pildora.left() + 34.0, pildora.center().y - galeria.size().y / 2.0), galeria, Color32::WHITE);
+                    }
+
+                    // Mi vista (esquina inferior derecha): la cámara, o la pantalla que comparto (16:9).
+                    if llamada.camara || llamada.compartiendo {
+                        let tam_mini = if llamada.compartiendo { vec2(240.0, 135.0) } else { vec2(200.0, 150.0) };
+                        let mini = Rect::from_min_size(pos2(r.right() - 16.0 - tam_mini.x, r.bottom() - 124.0 - tam_mini.y), tam_mini);
                         p.rect_filled(mini, 12.0, Color32::from_rgb(0x20, 0x20, 0x20));
                         match crate::videollamada::cuadro_propio() {
                             Some(c) => {
@@ -251,7 +276,7 @@ fn ventana_video(app: &mut App, ctx: &egui::Context, llamada: &crate::estado::Es
                     let silenciado = llamada.silenciado;
                     let fondo_mic = if silenciado { Color32::WHITE } else { Color32::from_white_alpha(40) };
                     let color_mic = if silenciado { Color32::BLACK } else { Color32::WHITE };
-                    if boton(ui, pos2(r.center().x - 100.0, y), fondo_mic, if silenciado { "Activar micrófono" } else { "Silenciar" }, "v-mic", move |p, c| {
+                    if boton(ui, pos2(r.center().x - 150.0, y), fondo_mic, if silenciado { "Activar micrófono" } else { "Silenciar" }, "v-mic", move |p, c| {
                         icono_mic(p, c, color_mic, silenciado)
                     }) {
                         app.enviar(Comando::SilenciarLlamada(!silenciado));
@@ -259,12 +284,24 @@ fn ventana_video(app: &mut App, ctx: &egui::Context, llamada: &crate::estado::Es
                     let cam = llamada.camara;
                     let fondo_cam = if !cam { Color32::WHITE } else { Color32::from_white_alpha(40) };
                     let color_cam = if !cam { Color32::BLACK } else { Color32::WHITE };
-                    if boton(ui, pos2(r.center().x, y), fondo_cam, if cam { "Apagar cámara" } else { "Activar cámara" }, "v-cam", move |p, c| {
+                    if boton(ui, pos2(r.center().x - 50.0, y), fondo_cam, if cam { "Apagar cámara" } else { "Activar cámara" }, "v-cam", move |p, c| {
                         icono_camara(p, c, color_cam, cam)
                     }) {
                         app.enviar(Comando::CamaraLlamada(!cam));
                     }
-                    if boton(ui, pos2(r.center().x + 100.0, y), ROJO_COLGAR, "Colgar", "v-colgar", |p, c| iconos::llamada(p, c, 24.0, Color32::WHITE)) {
+                    let compartiendo = llamada.compartiendo;
+                    let fondo_pan = if compartiendo { VERDE_ACEPTAR } else { Color32::from_white_alpha(40) };
+                    if boton(
+                        ui,
+                        pos2(r.center().x + 50.0, y),
+                        fondo_pan,
+                        if compartiendo { "Dejar de compartir" } else { "Compartir pantalla" },
+                        "v-pantalla",
+                        |p, c| icono_pantalla(p, c, Color32::WHITE),
+                    ) {
+                        app.enviar(Comando::CompartirPantalla(!compartiendo));
+                    }
+                    if boton(ui, pos2(r.center().x + 150.0, y), ROJO_COLGAR, "Colgar", "v-colgar", |p, c| iconos::llamada(p, c, 24.0, Color32::WHITE)) {
                         app.enviar(Comando::Colgar);
                     }
                 });
@@ -283,4 +320,19 @@ fn icono_camara(p: &egui::Painter, c: Pos2, color: Color32, encendida: bool) {
     if !encendida {
         p.line_segment([c + vec2(-11.0, -10.0), c + vec2(11.0, 10.0)], s);
     }
+}
+
+/// Monitor con una flecha hacia arriba (compartir pantalla).
+fn icono_pantalla(p: &egui::Painter, c: Pos2, color: Color32) {
+    let s = Stroke::new(2.0, color);
+    let centro = c + vec2(0.0, -2.0);
+    p.rect_stroke(Rect::from_center_size(centro, vec2(22.0, 15.0)), 2.5, s, egui::StrokeKind::Middle);
+    // Pie del monitor.
+    p.line_segment([c + vec2(0.0, 5.5), c + vec2(0.0, 9.0)], s);
+    p.line_segment([c + vec2(-5.0, 9.5), c + vec2(5.0, 9.5)], s);
+    // Flecha.
+    let punta = centro + vec2(0.0, -4.0);
+    p.line_segment([centro + vec2(0.0, 3.5), punta], s);
+    p.line_segment([punta + vec2(-3.5, 3.5), punta], s);
+    p.line_segment([punta + vec2(3.5, 3.5), punta], s);
 }

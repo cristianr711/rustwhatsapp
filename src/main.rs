@@ -14,6 +14,9 @@ mod llamadas;
 mod sistema;
 mod videollamada;
 mod adjuntos;
+mod notificaciones;
+mod grabadora;
+mod encuestas;
 
 fn icono() -> egui::IconData {
     // Icono de la app (assets/whatsapp.png, el mismo del banner), incluido en el ejecutable.

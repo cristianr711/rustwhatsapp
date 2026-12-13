@@ -20,6 +20,7 @@ pub mod chats;
 pub mod conversacion;
 #[allow(dead_code)]
 pub mod emojis;
+pub mod encuesta;
 pub mod fondo_video;
 #[allow(dead_code)]
 pub mod iconos;
@@ -857,6 +858,7 @@ impl eframe::App for App {
         self.ctx_anim = Some(ctx.clone());
         self.limpiar_texturas();
         self.atender_audio(&ctx);
+        crate::notificaciones::atender(self, &ctx);
 
         let (fase, hay_chats) = {
             let e = self.estado.lock().unwrap();
@@ -914,6 +916,7 @@ impl eframe::App for App {
         dialogo_estado_media(self, &ctx);
         archivos::selector(self, &ctx);
         adjuntar::dibujar(self, &ctx);
+        encuesta::ventana_votos(self, &ctx);
         self.dibujar_aviso(&ctx);
     }
 }
