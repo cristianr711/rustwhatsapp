@@ -54,3 +54,7 @@ codegen-units = 256
 [profile.release.package.wacore]
 opt-level = 2
 codegen-units = 64
+
+[build-dependencies]
+# Icono incrustado en el .exe de Windows (solo se usa al compilar para Windows).
+winresource = "0.1"

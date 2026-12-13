@@ -84,6 +84,7 @@ jobs:
           cp target/release/whatsapp "$APP/Contents/MacOS/whatsapp"
           cp empaquetado/macos/Info.plist "$APP/Contents/Info.plist"
           cp assets/whatsapp.png "$APP/Contents/Resources/"
+          cp empaquetado/macos/whatsapp.icns "$APP/Contents/Resources/whatsapp.icns"
           cp -r mcp "$APP/Contents/Resources/"
           cp README.md empaquetado/INSTALAR.md dist/
           cd dist && zip -qry ../whatsapp-rust-${{ matrix.nombre }}.zip WhatsApp.app README.md INSTALAR.md
