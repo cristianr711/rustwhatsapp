@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="-128 -128 256 256">
+  <defs>
+    <linearGradient id="verde" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#25d366"/><stop offset="1" stop-color="#00a884"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(6 -6) scale(1.35)">
+    <path d="M-78 0 a78 78 0 1 1 22 54 l-30 10 l10 -28 a78 78 0 0 1 -2 -36 z" fill="url(#verde)"/>
+    <circle r="30" fill="none" stroke="#0b141a" stroke-width="9"/>
+    <g fill="#0b141a">
+      <rect x="-6" y="-46" width="12" height="14" rx="3"/><rect x="-6" y="32" width="12" height="14" rx="3"/>
+      <rect x="-46" y="-6" width="14" height="12" rx="3"/><rect x="32" y="-6" width="14" height="12" rx="3"/>
+      <g transform="rotate(45)">
+        <rect x="-6" y="-46" width="12" height="14" rx="3"/><rect x="-6" y="32" width="12" height="14" rx="3"/>
+        <rect x="-46" y="-6" width="14" height="12" rx="3"/><rect x="32" y="-6" width="14" height="12" rx="3"/>
+      </g>
+      <text x="0" y="12" font-family="DejaVu Sans, Arial, sans-serif" font-size="34" font-weight="700" text-anchor="middle">R</text>
+    </g>
+  </g>
+</svg>

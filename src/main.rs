@@ -14,25 +14,12 @@ mod llamadas;
 mod sistema;
 
 fn icono() -> egui::IconData {
-    const N: u32 = 64;
-    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
-    let c = N as f32 / 2.0;
-    for y in 0..N {
-        for x in 0..N {
-            let (dx, dy) = (x as f32 + 0.5 - c, y as f32 + 0.5 - c);
-            let d = (dx * dx + dy * dy).sqrt();
-            let r = c * 0.6;
-            let px = if d > c - 0.5 {
-                [0, 0, 0, 0]
-            } else if (d - r).abs() < c * 0.1 {
-                [255, 255, 255, 255]
-            } else {
-                [37, 211, 102, 255]
-            };
-            rgba.extend_from_slice(&px);
-        }
-    }
-    egui::IconData { rgba, width: N, height: N }
+    // Icono de la app (assets/whatsapp.png, el mismo del banner), incluido en el ejecutable.
+    let img = image::load_from_memory(include_bytes!("../assets/whatsapp.png"))
+        .map(|i| i.thumbnail(256, 256).to_rgba8())
+        .unwrap_or_else(|_| image::RgbaImage::new(1, 1));
+    let (width, height) = img.dimensions();
+    egui::IconData { rgba: img.into_raw(), width, height }
 }
 
 fn main() -> eframe::Result {
