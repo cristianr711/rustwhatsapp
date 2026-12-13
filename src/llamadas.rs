@@ -1,0 +1,274 @@
+//! Llamadas de voz de WhatsApp (feature `voip` de whatsapp-rust).
+//!
+//! - Audio: la librería pide PCM de 16 kHz, mono, i16, en bloques (20 ms = 320 muestras).
+//!   Micrófono y altavoz se manejan con procesos `gst-launch-1.0` (PulseAudio/PipeWire del sistema):
+//!   `autoaudiosrc → S16LE 16 kHz mono → stdout` y `stdin → S16LE 16 kHz mono → autoaudiosink`.
+//! - Estado para la interfaz: `Estado::llamada` (quién, entrante/saliente, fase, inicio, silencio).
+//! - Una sola llamada a la vez (como WhatsApp Web).
+//!
+//! Videollamadas: la librería transporta H.264 ya codificado; queda para un segundo paso
+//! (x264enc / avdec_h264 están instalados). Por ahora las videollamadas se hacen solo con audio.
+
+use std::io::{Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use whatsapp_rust::Client;
+use whatsapp_rust::voip::CallHandle;
+use whatsapp_rust::wacore::types::call::{CallAction, IncomingCall};
+
+use crate::estado::{self, Compartido, EstadoLlamada};
+
+/// Muestras por bloque (20 ms a 16 kHz).
+const BLOQUE: usize = 320;
+
+/// Llamada entrante que suena (para contestar o rechazar).
+static ENTRANTE: Mutex<Option<IncomingCall>> = Mutex::new(None);
+/// Llamada en curso.
+static ACTUAL: Mutex<Option<CallHandle>> = Mutex::new(None);
+/// Procesos de micrófono y altavoz de la llamada en curso.
+static AUDIO: Mutex<Option<Audio>> = Mutex::new(None);
+
+struct Audio {
+    procesos: Vec<Child>,
+}
+
+impl Drop for Audio {
+    fn drop(&mut self) {
+        for p in &mut self.procesos {
+            let _ = p.kill();
+            let _ = p.wait();
+        }
+    }
+}
+
+/// Arranca micrófono y altavoz. Devuelve (fuente para la librería, sumidero para la librería).
+fn abrir_audio() -> Result<(async_channel::Receiver<Vec<i16>>, async_channel::Sender<Vec<i16>>), String> {
+    let caps = "audio/x-raw,format=S16LE,rate=16000,channels=1,layout=interleaved";
+    // Micrófono → stdout.
+    let mut mic = Command::new("gst-launch-1.0")
+        .args(["-q", "autoaudiosrc", "!", "audioconvert", "!", "audioresample", "!", caps, "!", "fdsink", "fd=1", "sync=false"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("no se pudo abrir el micrófono (gst-launch-1.0): {e}"))?;
+    // stdin → altavoz.
+    let mut parlante = Command::new("gst-launch-1.0")
+        .args([
+            "-q", "fdsrc", "fd=0", "!", "rawaudioparse", "use-sink-caps=false", "format=pcm", "pcm-format=s16le",
+            "sample-rate=16000", "num-channels=1", "!", "audioconvert", "!", "audioresample", "!", "autoaudiosink", "sync=false",
+        ])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("no se pudo abrir el altavoz (gst-launch-1.0): {e}"))?;
+
+    let (tx_mic, rx_mic) = async_channel::bounded::<Vec<i16>>(50);
+    let (tx_parlante, rx_parlante) = async_channel::bounded::<Vec<i16>>(50);
+
+    if let Some(mut salida) = mic.stdout.take() {
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; BLOQUE * 2];
+            while salida.read_exact(&mut buf).is_ok() {
+                let muestras: Vec<i16> = buf.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+                // Si la llamada no consume, se descarta (VoIP tolera pérdidas).
+                if tx_mic.is_closed() {
+                    break;
+                }
+                let _ = tx_mic.try_send(muestras);
+            }
+        });
+    }
+    if let Some(mut entrada) = parlante.stdin.take() {
+        std::thread::spawn(move || {
+            while let Ok(muestras) = rx_parlante.recv_blocking() {
+                let bytes: Vec<u8> = muestras.iter().flat_map(|m| m.to_le_bytes()).collect();
+                if entrada.write_all(&bytes).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    *AUDIO.lock().unwrap() = Some(Audio { procesos: vec![mic, parlante] });
+    Ok((rx_mic, tx_parlante))
+}
+
+fn cerrar_audio() {
+    *AUDIO.lock().unwrap() = None;
+}
+
+fn poner_estado(estado: &Compartido, l: Option<EstadoLlamada>) {
+    estado.lock().unwrap().llamada = l;
+    estado::redibujar();
+}
+
+fn cambiar_fase(estado: &Compartido, fase: &str, conectada: bool) {
+    let mut e = estado.lock().unwrap();
+    if let Some(l) = e.llamada.as_mut() {
+        l.fase = fase.to_string();
+        if conectada && l.inicio.is_none() {
+            l.inicio = Some(Instant::now());
+        }
+    }
+    drop(e);
+    estado::redibujar();
+}
+
+/// Sigue la llamada en curso: actualiza la fase y limpia todo al terminar.
+fn vigilar(handle: CallHandle, estado: Compartido) {
+    tokio::spawn(async move {
+        let h2 = handle.clone();
+        let e2 = estado.clone();
+        let vigia = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let fase = format!("{:?}", h2.phase());
+                let (texto, conectada) = if h2.media_connected() || fase.contains("Active") {
+                    ("", true)
+                } else if fase.contains("Ringing") {
+                    ("Sonando…", false)
+                } else if fase.contains("Connecting") {
+                    ("Conectando…", false)
+                } else if fase.contains("Ended") {
+                    break;
+                } else {
+                    ("Llamando…", false)
+                };
+                cambiar_fase(&e2, texto, conectada);
+            }
+        });
+        handle.wait_ended().await;
+        vigia.abort();
+        cerrar_audio();
+        *ACTUAL.lock().unwrap() = None;
+        let fin = estado.lock().unwrap().llamada.as_ref().map(|l| (l.jid.clone(), l.entrante, l.video, l.inicio));
+        if let Some((jid, entrante, video, inicio)) = fin {
+            let duracion = inicio.map(|i| i.elapsed().as_secs() as i64).unwrap_or(0);
+            let mut e = estado.lock().unwrap();
+            e.agregar_llamada(estado::Llamada { jid, ts: chrono::Utc::now().timestamp(), entrante, video, perdida: false, duracion });
+            e.aviso = Some("Llamada finalizada".into());
+        }
+        poner_estado(&estado, None);
+    });
+}
+
+/// Evento `IncomingCall`: si es una oferta 1:1, la deja sonando; si el otro cuelga, la quita.
+/// Devuelve `true` si la consumió.
+pub fn al_recibir(estado: &Compartido, inc: &IncomingCall) -> bool {
+    match &inc.action {
+        CallAction::Offer { is_video, group_jid, call_creator, .. } => {
+            if group_jid.is_some() || ACTUAL.lock().unwrap().is_some() {
+                return false;
+            }
+            let jid = {
+                let e = estado.lock().unwrap();
+                e.normalizar(&call_creator.to_non_ad_string())
+            };
+            *ENTRANTE.lock().unwrap() = Some(inc.clone());
+            poner_estado(
+                estado,
+                Some(EstadoLlamada { jid, entrante: true, video: *is_video, fase: "Llamada entrante".into(), inicio: None, silenciado: false }),
+            );
+            true
+        }
+        CallAction::Terminate { .. } | CallAction::Reject { .. } => {
+            let sonando = ENTRANTE.lock().unwrap().take().is_some();
+            if sonando && ACTUAL.lock().unwrap().is_none() {
+                poner_estado(estado, None);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Llamar a `jid` (voz; `video` se marca pero por ahora va solo con audio).
+pub async fn llamar(client: Arc<Client>, estado: Compartido, jid: String, video: bool) -> Result<(), String> {
+    if ACTUAL.lock().unwrap().is_some() {
+        return Err("ya hay una llamada en curso".into());
+    }
+    let destino: whatsapp_rust::Jid = jid.parse().map_err(|_| "número no válido".to_string())?;
+    poner_estado(
+        &estado,
+        Some(EstadoLlamada { jid: jid.clone(), entrante: false, video, fase: "Llamando…".into(), inicio: None, silenciado: false }),
+    );
+    let (fuente, sumidero) = match abrir_audio() {
+        Ok(a) => a,
+        Err(e) => {
+            poner_estado(&estado, None);
+            return Err(e);
+        }
+    };
+    let voip = client.voip();
+    match voip.call(&destino).audio(fuente, sumidero).start().await {
+        Ok(h) => {
+            *ACTUAL.lock().unwrap() = Some(h.clone());
+            vigilar(h, estado);
+            Ok(())
+        }
+        Err(e) => {
+            cerrar_audio();
+            poner_estado(&estado, None);
+            Err(format!("no se pudo llamar: {e}"))
+        }
+    }
+}
+
+/// Contestar la llamada entrante.
+pub async fn contestar(client: Arc<Client>, estado: Compartido) -> Result<(), String> {
+    let Some(inc) = ENTRANTE.lock().unwrap().take() else { return Err("la llamada ya terminó".into()) };
+    cambiar_fase(&estado, "Conectando…", false);
+    let (fuente, sumidero) = abrir_audio()?;
+    let voip = client.voip();
+    match voip.accept(&inc).audio(fuente, sumidero).start().await {
+        Ok(h) => {
+            if let Some(l) = estado.lock().unwrap().llamada.as_mut() {
+                l.entrante = true;
+            }
+            *ACTUAL.lock().unwrap() = Some(h.clone());
+            vigilar(h, estado);
+            Ok(())
+        }
+        Err(e) => {
+            cerrar_audio();
+            poner_estado(&estado, None);
+            Err(format!("no se pudo contestar: {e}"))
+        }
+    }
+}
+
+/// Rechazar la llamada entrante.
+pub async fn rechazar(client: Arc<Client>, estado: Compartido) -> Result<(), String> {
+    let inc = ENTRANTE.lock().unwrap().take();
+    poner_estado(&estado, None);
+    if let Some(inc) = inc {
+        client.voip().reject(&inc).await.map_err(|e| format!("{e}"))?;
+    }
+    Ok(())
+}
+
+/// Colgar la llamada en curso (o cancelar la que está sonando).
+pub async fn colgar(client: Arc<Client>, estado: Compartido) -> Result<(), String> {
+    let h = ACTUAL.lock().unwrap().clone();
+    match h {
+        Some(h) => {
+            let _ = h.terminate().await;
+            Ok(())
+        }
+        None => rechazar(client, estado).await,
+    }
+}
+
+/// Silenciar / activar el micrófono.
+pub async fn silenciar(estado: Compartido, silencio: bool) -> Result<(), String> {
+    let h = ACTUAL.lock().unwrap().clone();
+    if let Some(h) = h {
+        h.set_muted(silencio).await.map_err(|e| format!("{e}"))?;
+        if let Some(l) = estado.lock().unwrap().llamada.as_mut() {
+            l.silenciado = silencio;
+        }
+        estado::redibujar();
+    }
+    Ok(())
+}

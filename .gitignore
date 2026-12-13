@@ -1,0 +1,13 @@
+# Compilación
+/target/
+/version-web/target/
+
+# Datos personales (se quedan solo en este PC)
+CONTEXTO_PARA_CLAUDE.txt
+INVENTARIO_WHATSAPP_WEB.md
+
+# Datos de sesión por si alguna vez quedan aquí
+*.db
+chats.json
+tema.json
+__pycache__/

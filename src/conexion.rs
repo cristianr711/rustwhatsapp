@@ -1,0 +1,2333 @@
+//! Conexión con los servidores de WhatsApp usando el protocolo multi-dispositivo
+//! (whatsapp-rust). Corre en su propio hilo con un runtime de tokio.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+use whatsapp_rust::prelude::*;
+
+use crate::estado::{self, AudioListo, Avatar, Cita, Compartido, Fase, Llamada, Media, Mensaje, TipoMedia};
+use crate::media;
+use crate::llamadas;
+
+pub enum Comando {
+    Enviar { chat: String, texto: String, cita: Option<Cita> },
+    NuevoQr,
+    /// Descargar y decodificar una imagen/sticker para mostrarla.
+    CargarImagen { id: String, media: Media, clave: String, max: u32 },
+    /// Descargar y decodificar una nota de voz.
+    Reproducir { id: String, media: Media },
+    /// Descargar y abrir con el programa del sistema (videos, documentos).
+    Abrir { id: String, media: Media },
+    Avatar { jid: String },
+    /// Enviar confirmación de lectura: (id del mensaje, jid del autor en grupos).
+    MarcarLeido { chat: String, mensajes: Vec<(String, String)> },
+    /// Enviar una foto o un documento desde el disco.
+    EnviarArchivo { chat: String, ruta: PathBuf, como_documento: bool, texto: String },
+    CerrarSesion,
+    /// Pedir al teléfono el historial de un chat (`anteriores` = mensajes más viejos que los que tengo;
+    /// si es false, re-pide los últimos para completar fotos/audios de mensajes viejos).
+    Historial { chat: String, anteriores: bool },
+    /// Archivar / fijar / silenciar / restringir en el servidor (se sincroniza con el teléfono).
+    AccionChat { chat: String, accion: AccionChat },
+    /// Cargar los mensajes de un canal.
+    CanalMensajes { jid: String },
+    SeguirCanal { jid: String, seguir: bool },
+    CrearCanal { nombre: String, descripcion: String },
+    /// Recargar el directorio de canales recomendados.
+    Directorio,
+
+    // ---- Mensajes (contrato para agentes; implementados en `atender`) ----
+    /// Reaccionar a un mensaje (emoji vacío = quitar la reacción).
+    Reaccionar { chat: String, id: String, autor_jid: String, de_mi: bool, emoji: String },
+    /// Eliminar un mensaje: para mí o para todos.
+    EliminarMensaje { chat: String, id: String, autor_jid: String, de_mi: bool, para_todos: bool },
+    EditarMensaje { chat: String, id: String, texto: String },
+    /// Reenviar un mensaje (texto o media ya guardada) a otros chats.
+    Reenviar { chat: String, id: String, destinos: Vec<String> },
+    /// Solo descarga el archivo a la caché (visor de documentos). Si falla, `clave` va a
+    /// `imagenes_fallidas` para que la interfaz muestre el error.
+    Descargar { id: String, media: Media, clave: String },
+    /// Envía un sticker ya subido al CDN (recientes/favoritos del panel de stickers).
+    EnviarSticker { chat: String, media: Media, origen: String },
+    Destacar { chat: String, id: String, autor_jid: String, de_mi: bool, destacar: bool },
+    // ---- Chats y contactos ----
+    Bloquear { jid: String, bloquear: bool },
+    VaciarChat { chat: String },
+    EliminarChat { chat: String },
+    /// Pide "Info." de un contacto (frase de estado/about) → estado.info_contactos.
+    InfoContacto { jid: String },
+    /// Pide metadatos del grupo (asunto, descripción, participantes) → estado.info_grupos.
+    InfoGrupo { jid: String },
+    SalirGrupo { jid: String },
+    CrearGrupo { nombre: String, participantes: Vec<String> },
+    /// "Escribiendo…" en el chat abierto.
+    Escribiendo { chat: String, escribiendo: bool },
+    /// Suscribirse a "en línea / últ. vez" de un contacto → estado.presencias.
+    SuscribirPresencia { jid: String },
+    MensajesTemporales { chat: String, segundos: u32 },
+    // ---- Perfil y privacidad ----
+    CambiarNombre { nombre: String },
+    CambiarInfo { texto: String },
+    CambiarFotoPerfil { ruta: PathBuf },
+    /// Lee los ajustes de privacidad → estado.privacidad.
+    LeerPrivacidad,
+    /// ajuste: "last"|"online"|"profile"|"status"|"readreceipts"|"groupadd"|"calladd";
+    /// valor: "all"|"contacts"|"contact_blacklist"|"none"|"match_last_seen".
+    CambiarPrivacidad { ajuste: String, valor: String },
+    /// Lista de bloqueados → estado.bloqueados.
+    LeerBloqueados,
+    /// Publicar un estado de texto.
+    EstadoTexto { texto: String, color_argb: u32 },
+    /// Llamadas de voz (ver llamadas.rs).
+    Llamar { jid: String, video: bool },
+    Contestar,
+    Rechazar,
+    Colgar,
+    SilenciarLlamada(bool),
+    /// Publica un estado con foto o video del disco (pie opcional).
+    EstadoMedia { ruta: PathBuf, texto: String },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum AccionChat {
+    Archivar(bool),
+    Fijar(bool),
+    Silenciar(bool),
+    Restringir(bool),
+    MarcarLeido(bool),
+}
+
+pub fn iniciar(estado: Compartido) -> mpsc::UnboundedSender<Comando> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    std::thread::Builder::new()
+        .name("whatsapp".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("no se pudo crear el runtime de tokio");
+            rt.block_on(bucle(estado, rx));
+        })
+        .expect("no se pudo crear el hilo de red");
+    tx
+}
+
+fn fase(estado: &Compartido, f: Fase) {
+    estado.lock().unwrap().fase = f;
+    estado::redibujar();
+}
+
+fn ahora() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn borrar_sesion(db: &std::path::Path) {
+    for ext in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{ext}", db.display()));
+    }
+}
+
+async fn bucle(estado: Compartido, mut rx: mpsc::UnboundedReceiver<Comando>) {
+    // Guardado periódico de chats.
+    {
+        let e = estado.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                e.lock().unwrap().guardar_si_hace_falta();
+            }
+        });
+    }
+
+    let db = estado::dir_datos().join("sesion.db");
+    loop {
+        fase(&estado, Fase::Conectando);
+        let sesion_cerrada = Arc::new(AtomicBool::new(false));
+        let qr_agotado = Arc::new(AtomicBool::new(false));
+
+        let store = match SqliteStore::open(&db.to_string_lossy()).await {
+            Ok(s) => s,
+            Err(e) => {
+                fase(&estado, Fase::Desconectado(format!("Error abriendo la sesión: {e}")));
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                continue;
+            }
+        };
+
+        let e_ev = estado.clone();
+        let (sc, qa) = (sesion_cerrada.clone(), qr_agotado.clone());
+        let e_msg = estado.clone();
+        let bot = Bot::builder()
+            .with_backend(store)
+            .on_event(move |ev, client| {
+                manejar_evento(&e_ev, &ev, &client, &sc, &qa);
+                async {}
+            })
+            .on_message(move |ctx| {
+                manejar_mensaje(&e_msg, &ctx);
+                async {}
+            })
+            .build()
+            .await;
+
+        let bot = match bot {
+            Ok(b) => b,
+            Err(e) => {
+                fase(&estado, Fase::Desconectado(format!("No se pudo iniciar: {e}")));
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                continue;
+            }
+        };
+
+        let client = bot.client();
+        let mut handle = bot.spawn();
+        let limite_avatares = Arc::new(tokio::sync::Semaphore::new(2));
+
+        // Atendemos los comandos de la interfaz mientras el bot corre.
+        loop {
+            tokio::select! {
+                _ = &mut handle => break,
+                cmd = rx.recv() => match cmd {
+                    Some(Comando::NuevoQr) => {}
+                    Some(Comando::CerrarSesion) => {
+                        let _ = client.logout().await;
+                        sesion_cerrada.store(true, Ordering::SeqCst);
+                        {
+                            let mut e = estado.lock().unwrap();
+                            e.datos = Default::default();
+                            e.abierto = None;
+                            e.sucio = true;
+                        }
+                        handle.abort();
+                        break;
+                    }
+                    Some(otro) => atender(otro, &client, &estado, &limite_avatares),
+                    None => return,
+                }
+            }
+        }
+        drop(client);
+
+        if sesion_cerrada.load(Ordering::SeqCst) {
+            // Dispositivo desvinculado: borramos la sesión para pedir un QR nuevo.
+            borrar_sesion(&db);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        } else if qr_agotado.load(Ordering::SeqCst) {
+            fase(&estado, Fase::Desconectado("El código QR caducó.".into()));
+            loop {
+                match rx.recv().await {
+                    Some(Comando::NuevoQr) => break,
+                    Some(_) => {}
+                    None => return,
+                }
+            }
+        } else {
+            fase(&estado, Fase::Desconectado("Sin conexión. Reintentando…".into()));
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    }
+}
+
+fn mensaje_propio(id: String, texto: String, media: Option<Media>, cita: Option<Cita>, enviado: bool) -> Mensaje {
+    Mensaje {
+        id,
+        de_mi: true,
+        autor: String::new(),
+        autor_jid: String::new(),
+        texto,
+        ts: ahora(),
+        fallido: !enviado,
+        media,
+        envio: if enviado { 1 } else { 0 },
+        cita,
+        ..Default::default()
+    }
+}
+
+async fn enviar(client: Arc<Client>, estado: Compartido, chat: String, texto: String, cita: Option<Cita>) {
+    let Ok(jid) = chat.parse::<Jid>() else { return };
+    let res = match &cita {
+        Some(c) => {
+            // Respuesta citando un mensaje.
+            let mut ctx = wa::ContextInfo::default();
+            ctx.stanza_id = Some(c.id.clone());
+            if !c.autor_jid.is_empty() {
+                ctx.participant = Some(c.autor_jid.clone());
+            }
+            ctx.quoted_message = MessageField::some(wa::Message::text(c.texto.clone()));
+            client.send_message(jid, wa::Message::text_with_context(texto.clone(), ctx)).await
+        }
+        None => client.send_text(jid, texto.clone()).await,
+    };
+    let (id, ok) = match &res {
+        Ok(r) => (r.message_id.to_string(), true),
+        Err(err) => {
+            log::error!("Error enviando mensaje: {err}");
+            (format!("local-{}-{}", ahora(), texto.len()), false)
+        }
+    };
+    estado.lock().unwrap().agregar(&chat, mensaje_propio(id, texto, None, cita, ok), false);
+    estado::redibujar();
+}
+
+fn nivel_envio(s: Option<wa::web_message_info::Status>) -> u8 {
+    use wa::web_message_info::Status;
+    match s {
+        Some(Status::READ) | Some(Status::PLAYED) => 3,
+        Some(Status::DELIVERY_ACK) => 2,
+        Some(Status::SERVER_ACK) => 1,
+        Some(Status::PENDING) => 1,
+        _ => 1,
+    }
+}
+
+/// Mensaje citado (respuesta) de un mensaje.
+/// ¿Mensaje reenviado? 1 = reenviado, 2 = reenviado muchas veces (5 o más), 0 = no.
+fn nivel_reenvio(msg: &wa::Message) -> u8 {
+    let Some(ctx) = msg.context_info() else { return 0 };
+    let veces = ctx.forwarding_score.unwrap_or(0);
+    if veces >= 5 {
+        2
+    } else if ctx.is_forwarded.unwrap_or(false) || veces > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn extraer_cita(e: &estado::Estado, msg: &wa::Message, yo: &str) -> Option<Cita> {
+    let ctx = msg.context_info()?;
+    let id = ctx.stanza_id.clone()?;
+    let citado = ctx.quoted_message.as_option()?;
+    let (texto, media) = media::extraer("", citado)?;
+    let autor_jid = ctx.participant.as_deref().map(|p| e.normalizar(p)).unwrap_or_default();
+    let de_mi = !yo.is_empty() && autor_jid.split('@').next() == yo.split('@').next();
+    Some(Cita { id, autor_jid, de_mi, texto, media: media.map(|m| m.tipo) })
+}
+
+fn manejar_evento(estado: &Compartido, ev: &Event, client: &Arc<Client>, sesion_cerrada: &AtomicBool, qr_agotado: &AtomicBool) {
+    match ev {
+        Event::PairingQrCode(qr) => fase(estado, Fase::Qr(qr.code.clone())),
+        Event::PairingQrCodesExhausted(_) => qr_agotado.store(true, Ordering::SeqCst),
+        Event::PairSuccess(_) => fase(estado, Fase::Conectando),
+        Event::Connected(_) => {
+            let mut e = estado.lock().unwrap();
+            e.fase = Fase::Conectado;
+            if let Some(pn) = client.pn() {
+                e.datos.yo = pn.to_non_ad_string();
+                // Mi propio LID también soy yo (aparece como autor de citas y en grupos).
+                if let Some(lid) = client.lid() {
+                    let yo = e.datos.yo.clone();
+                    e.registrar_lid(&lid.to_non_ad_string(), &yo);
+                }
+            }
+            let nombre = client.push_name();
+            if !nombre.is_empty() {
+                e.datos.mi_nombre = nombre;
+            }
+            // Lista de cuentas (selector de cuentas): nombre y número de esta.
+            estado::registrar_cuenta(&e.datos.mi_nombre, &e.datos.yo);
+            e.sucio = true;
+            drop(e);
+            estado::redibujar();
+            let (c, est) = (client.clone(), estado.clone());
+            tokio::spawn(async move { sincronizar(c, est).await });
+        }
+        Event::Disconnected(_) => {
+            let mut e = estado.lock().unwrap();
+            if e.fase == Fase::Conectado {
+                e.fase = Fase::Desconectado("Reconectando…".into());
+            }
+            drop(e);
+            estado::redibujar();
+        }
+        Event::LoggedOut(_) => {
+            sesion_cerrada.store(true, Ordering::SeqCst);
+            let mut e = estado.lock().unwrap();
+            e.datos = Default::default();
+            e.abierto = None;
+            e.sucio = true;
+            e.fase = Fase::Desconectado("Se cerró la sesión desde el teléfono.".into());
+            drop(e);
+            estado::redibujar();
+        }
+        Event::TemporaryBan(b) => fase(
+            estado,
+            Fase::Desconectado(format!("WhatsApp bloqueó temporalmente la cuenta: {:?}", b.code)),
+        ),
+        Event::HistorySync(h) => {
+            if let Some(hs) = h.get() {
+                procesar_historial(estado, hs);
+            }
+        }
+        Event::Receipt(r) => {
+            use whatsapp_rust::wacore::types::presence::ReceiptType;
+            let nivel = match r.r#type {
+                ReceiptType::Delivered => 2,
+                ReceiptType::Read | ReceiptType::Played => 3,
+                ReceiptType::ReadSelf | ReceiptType::PlayedSelf => {
+                    // Lo leí desde otro dispositivo: ya no está "no leído".
+                    let mut e = estado.lock().unwrap();
+                    let chat = e.normalizar(&r.source.chat.to_non_ad_string());
+                    if let Some(c) = e.datos.chats.get_mut(&chat) {
+                        c.no_leidos = 0;
+                    }
+                    e.sucio = true;
+                    drop(e);
+                    estado::redibujar();
+                    return;
+                }
+                _ => return,
+            };
+            let ids: Vec<String> = r.message_ids.iter().map(|i| i.to_string()).collect();
+            estado.lock().unwrap().subir_envio(&r.source.chat.to_non_ad_string(), &ids, nivel);
+            estado::redibujar();
+        }
+        Event::ArchiveUpdate(u) => {
+            let mut e = estado.lock().unwrap();
+            e.chat_mut(&u.jid.to_non_ad_string()).archivado = u.action.archived.unwrap_or(false);
+            drop(e);
+            estado::redibujar();
+        }
+        Event::PinUpdate(u) => {
+            let mut e = estado.lock().unwrap();
+            e.chat_mut(&u.jid.to_non_ad_string()).fijado = u.action.pinned.unwrap_or(false);
+            drop(e);
+            estado::redibujar();
+        }
+        Event::MuteUpdate(u) => {
+            let mut e = estado.lock().unwrap();
+            e.chat_mut(&u.jid.to_non_ad_string()).silenciado = u.action.muted.unwrap_or(false);
+            drop(e);
+            estado::redibujar();
+        }
+        Event::LockChatUpdate(u) => {
+            let mut e = estado.lock().unwrap();
+            e.chat_mut(&u.jid.to_non_ad_string()).bloqueado = u.action.locked.unwrap_or(false);
+            drop(e);
+            estado::redibujar();
+        }
+        Event::ContactRemoved(c) => {
+            let mut e = estado.lock().unwrap();
+            let j = e.normalizar(&c.jid.to_non_ad_string());
+            if e.datos.contactos.remove(&j) {
+                e.sucio = true;
+            }
+        }
+        Event::ContactUpdate(c) => {
+            let a = &c.action;
+            let nombre = a.full_name.as_deref().or(a.first_name.as_deref());
+            let jid = c.jid.to_non_ad_string();
+            let mut e = estado.lock().unwrap();
+            // El contacto llega indexado por número (jid) con su LID, o al revés.
+            let pn = a.pn_jid.clone().or_else(|| jid.ends_with("@s.whatsapp.net").then(|| jid.clone()));
+            let lid = a.lid_jid.clone().or_else(|| jid.ends_with("@lid").then(|| jid.clone()));
+            if let (Some(lid), Some(pn)) = (lid.as_deref(), pn.as_deref()) {
+                e.registrar_lid(lid, pn);
+            }
+            if nombre.is_some() {
+                e.marcar_contacto(pn.as_deref().unwrap_or(&jid));
+            }
+            if let Some(n) = nombre {
+                e.poner_nombre(&jid, n, true);
+                if let Some(pn) = a.pn_jid.as_deref() {
+                    e.poner_nombre(pn, n, true);
+                }
+                if let Some(lid) = a.lid_jid.as_deref() {
+                    e.poner_nombre(lid, n, true);
+                }
+            }
+            drop(e);
+            estado::redibujar();
+        }
+        Event::ChatPresence(u) => {
+            use whatsapp_rust::wacore::types::presence::ChatActivity;
+            let mut e = estado.lock().unwrap();
+            let chat = e.normalizar(&u.source.chat.to_non_ad_string());
+            let es_grupo = u.source.is_group || chat.ends_with("@g.us");
+            let accion = match u.state {
+                ChatActivity::Typing => Some("escribiendo…"),
+                ChatActivity::RecordingAudio => Some("grabando audio…"),
+                _ => None,
+            };
+            match (accion, es_grupo) {
+                (Some(a), true) => {
+                    let quien = e.nombre_de(&u.source.sender.to_non_ad_string());
+                    e.presencias.insert(chat, format!("{quien} está {a}"));
+                }
+                (Some(a), false) => {
+                    e.presencias.insert(chat, a.to_string());
+                }
+                (None, true) => {
+                    e.presencias.remove(&chat);
+                }
+                (None, false) => {
+                    // Dejó de escribir: sigue en línea.
+                    if e.presencias.get(&chat).is_some_and(|p| es_actividad(p)) {
+                        e.presencias.insert(chat, "en línea".into());
+                    }
+                }
+            }
+            drop(e);
+            estado::redibujar();
+        }
+        Event::Presence(p) => {
+            use whatsapp_rust::wacore::types::presence::PresenceStatus;
+            let mut e = estado.lock().unwrap();
+            let jid = e.normalizar(&p.from.to_non_ad_string());
+            match p.status {
+                PresenceStatus::Available => {
+                    // Si está escribiendo, eso tiene prioridad sobre "en línea".
+                    if !e.presencias.get(&jid).is_some_and(|x| es_actividad(x)) {
+                        e.presencias.insert(jid, "en línea".into());
+                    }
+                }
+                _ => match p.last_seen {
+                    Some(ts) => {
+                        e.presencias.insert(jid, texto_ultima_vez(ts.as_secs()));
+                    }
+                    // Oculta su última vez: no mostramos nada.
+                    None => {
+                        e.presencias.remove(&jid);
+                    }
+                },
+            }
+            drop(e);
+            estado::redibujar();
+        }
+        Event::FavoriteStickerUpdate(u) => {
+            let a = &u.action;
+            let mut e = estado.lock().unwrap();
+            e.datos.stickers_favoritos.retain(|s| s.hash != u.filehash);
+            if a.is_favorite.unwrap_or(false) {
+                let md = Media {
+                    tipo: TipoMedia::Sticker,
+                    direct_path: a.direct_path.clone().unwrap_or_default(),
+                    media_key: a.media_key.as_ref().map(|k| k.iter().map(|b| format!("{b:02x}")).collect()).unwrap_or_default(),
+                    file_enc_sha256: a.file_enc_sha256.as_ref().map(|k| k.iter().map(|b| format!("{b:02x}")).collect()).unwrap_or_default(),
+                    file_sha256: base64_a_hex(&u.filehash),
+                    file_length: a.file_length.unwrap_or(0),
+                    mimetype: a.mimetype.clone().unwrap_or_else(|| "image/webp".into()),
+                    ancho: a.width.unwrap_or(0),
+                    alto: a.height.unwrap_or(0),
+                    segundos: 0,
+                    nombre: String::new(),
+                    miniatura: false,
+                    animado: false,
+                    sonido: None,
+                    miniatura_enlace: false,
+                };
+                let ts = u.timestamp.as_secs();
+                e.datos.stickers_favoritos.push(estado::StickerFav { hash: u.filehash.clone(), media: md, ts });
+                e.datos.stickers_favoritos.sort_by(|x, y| y.ts.cmp(&x.ts));
+            }
+            e.sucio = true;
+            drop(e);
+            estado::redibujar();
+        }
+        Event::StarUpdate(u) => {
+            let destacado = u.action.starred.unwrap_or(false);
+            estado
+                .lock()
+                .unwrap()
+                .poner_destacado(&u.chat_jid.to_non_ad_string(), &u.message_id, destacado);
+            estado::redibujar();
+        }
+        Event::DeleteChatUpdate(u) => {
+            let hasta = limite_rango(u.action.message_range.as_option(), u.action_timestamp.unwrap_or(u.timestamp).as_secs());
+            estado.lock().unwrap().borrar_chat_hasta(&u.jid.to_non_ad_string(), hasta);
+            estado::redibujar();
+        }
+        Event::ClearChatUpdate(u) => {
+            let hasta = limite_rango(u.action.message_range.as_option(), u.action_timestamp.unwrap_or(u.timestamp).as_secs());
+            estado
+                .lock()
+                .unwrap()
+                .vaciar_hasta(&u.jid.to_non_ad_string(), hasta, !u.delete_starred);
+            estado::redibujar();
+        }
+        Event::DeleteMessageForMeUpdate(u) => {
+            estado.lock().unwrap().quitar_mensaje(&u.chat_jid.to_non_ad_string(), &u.message_id);
+            estado::redibujar();
+        }
+        Event::GroupUpdate(u) => {
+            aplicar_cambio_grupo(estado, u);
+            estado::redibujar();
+        }
+        Event::PictureUpdate(u) => {
+            let crudo = u.jid.to_non_ad_string();
+            let mut e = estado.lock().unwrap();
+            let normal = e.normalizar(&crudo);
+            for j in [crudo, normal] {
+                let _ = std::fs::remove_file(estado::ruta_avatar(&j));
+                e.avatares.remove(&j);
+            }
+            drop(e);
+            estado::redibujar();
+        }
+        Event::UserAboutUpdate(u) => {
+            let mut e = estado.lock().unwrap();
+            let jid = e.normalizar(&u.jid.to_non_ad_string());
+            e.info_contactos.entry(jid).or_default().info = u.status.clone();
+            drop(e);
+            estado::redibujar();
+        }
+        Event::IncomingCall(c) => {
+            // Ofertas 1:1 → ventana de llamada entrante; el resto se registra como antes.
+            llamadas::al_recibir(estado, c);
+            registrar_llamada(estado, c);
+        }
+        Event::MissedCall(m) => {
+            let ts = m.timestamp.as_secs();
+            let mut e = estado.lock().unwrap();
+            let jid = e.normalizar(&m.from.to_non_ad_string());
+            let existe = match e.llamada_reciente_mut(&jid, ts, 120) {
+                Some(l) => {
+                    l.perdida = true;
+                    true
+                }
+                None => false,
+            };
+            if !existe {
+                e.agregar_llamada(Llamada { jid, ts, entrante: true, video: false, perdida: true, duracion: 0 });
+            }
+            drop(e);
+            estado::redibujar();
+        }
+        _ => {}
+    }
+}
+
+/// ¿Es un texto de actividad ("escribiendo…", "grabando audio…")?
+fn es_actividad(p: &str) -> bool {
+    p.ends_with("escribiendo…") || p.ends_with("grabando audio…")
+}
+
+/// Fecha límite (en segundos) de un borrado/vaciado sincronizado: el último mensaje del rango
+/// o, si no viene, el momento de la acción. Así no se borran mensajes que llegaron después.
+fn limite_rango(rango: Option<&wa::sync_action_value::SyncActionMessageRange>, accion: i64) -> i64 {
+    let ts = rango.and_then(|r| r.last_message_timestamp).filter(|t| *t > 0).unwrap_or(accion);
+    if ts > 10_000_000_000 { ts / 1000 } else { ts }
+}
+
+/// Cambios de un grupo (asunto, descripción, participantes, ajustes).
+fn aplicar_cambio_grupo(estado: &Compartido, u: &whatsapp_rust::wacore::types::events::GroupUpdate) {
+    use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction as A;
+    let gid = u.group_jid.to_non_ad_string();
+    let mut guardia = estado.lock().unwrap();
+    let e = &mut *guardia;
+    // jid de cada participante (preferimos el número de teléfono) y aprendemos lid ↔ número.
+    let mut jids = |lista: &[whatsapp_rust::wacore::stanza::groups::GroupParticipantInfo]| -> Vec<String> {
+        lista
+            .iter()
+            .map(|p| {
+                if let Some(pn) = &p.phone_number {
+                    let lid = p.lid.as_ref().unwrap_or(&p.jid);
+                    e.registrar_lid(&lid.to_non_ad_string(), &pn.to_non_ad_string());
+                }
+                e.normalizar(&p.phone_number.as_ref().unwrap_or(&p.jid).to_non_ad_string())
+            })
+            .collect()
+    };
+    match &*u.action {
+        A::Subject { subject, .. } => {
+            e.chat_mut(&gid).nombre = Some(subject.clone());
+            if let Some(g) = e.info_grupos.get_mut(&gid) {
+                g.asunto = subject.clone();
+            }
+        }
+        A::Description { description, .. } => {
+            if let Some(g) = e.info_grupos.get_mut(&gid) {
+                g.descripcion = description.clone().unwrap_or_default();
+            }
+        }
+        A::Add { participants, .. } => {
+            let nuevos = jids(participants.as_slice());
+            if let Some(g) = e.info_grupos.get_mut(&gid) {
+                for j in nuevos {
+                    if !g.participantes.iter().any(|(x, _)| *x == j) {
+                        g.participantes.push((j, false));
+                    }
+                }
+            }
+        }
+        A::Remove { participants, .. } => {
+            let fuera = jids(participants.as_slice());
+            if let Some(g) = e.info_grupos.get_mut(&gid) {
+                g.participantes.retain(|(x, _)| !fuera.contains(x));
+            }
+        }
+        A::Promote { participants, .. } | A::Demote { participants, .. } => {
+            let admin = matches!(&*u.action, A::Promote { .. });
+            let cambiados = jids(participants.as_slice());
+            if let Some(g) = e.info_grupos.get_mut(&gid) {
+                for (x, a) in g.participantes.iter_mut() {
+                    if cambiados.contains(x) {
+                        *a = admin;
+                    }
+                }
+            }
+        }
+        A::Announce | A::NotAnnounce => {
+            let solo = matches!(&*u.action, A::Announce);
+            if let Some(g) = e.info_grupos.get_mut(&gid) {
+                g.solo_admins_envian = solo;
+            }
+        }
+        A::Locked { .. } | A::Unlocked => {
+            let solo = matches!(&*u.action, A::Locked { .. });
+            if let Some(g) = e.info_grupos.get_mut(&gid) {
+                g.solo_admins_editan = solo;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Llamada entrante (oferta) o fin de una llamada.
+fn registrar_llamada(estado: &Compartido, c: &whatsapp_rust::wacore::types::call::IncomingCall) {
+    use whatsapp_rust::wacore::types::call::CallAction;
+    let ts = c.timestamp.map(|t| t.as_secs()).unwrap_or_else(ahora);
+    let mut e = estado.lock().unwrap();
+    match &c.action {
+        CallAction::Offer { call_creator, is_video, group_jid, .. } => {
+            let jid = group_jid.as_ref().unwrap_or(call_creator).to_non_ad_string();
+            let jid = e.normalizar(&jid);
+            e.agregar_llamada(Llamada { jid, ts, entrante: true, video: *is_video, perdida: false, duracion: 0 });
+        }
+        CallAction::Terminate { call_creator, reason, duration, .. } => {
+            let jid = e.normalizar(&call_creator.to_non_ad_string());
+            let atendida_en_otro = matches!(reason.as_deref(), Some("accepted_elsewhere") | Some("rejected_elsewhere"));
+            if let Some(l) = e.llamada_reciente_mut(&jid, ts, 3600) {
+                match duration {
+                    Some(d) if *d > 0 => {
+                        l.duracion = *d as i64;
+                        l.perdida = false;
+                    }
+                    _ => l.perdida = l.entrante && !atendida_en_otro,
+                }
+            }
+        }
+        _ => return,
+    }
+    drop(e);
+    estado::redibujar();
+}
+
+/// "últ. vez hoy a la(s) 3:25 p.m.", "últ. vez ayer a la(s) …", "últ. vez el lunes a la(s) …",
+/// "últ. vez el 3/12/2026 a la(s) …".
+fn texto_ultima_vez(ts: i64) -> String {
+    use chrono::{Datelike, TimeZone, Timelike};
+    let Some(t) = chrono::Local.timestamp_opt(ts, 0).single() else { return String::new() };
+    let (pm, h) = t.hour12();
+    let hora = format!("{}:{:02} {}", h, t.minute(), if pm { "p.m." } else { "a.m." });
+    let dias = (chrono::Local::now().date_naive() - t.date_naive()).num_days();
+    let dia = match dias {
+        i64::MIN..=0 => "hoy".to_string(),
+        1 => "ayer".to_string(),
+        2..=6 => {
+            let nombre = match t.weekday().num_days_from_monday() {
+                0 => "lunes",
+                1 => "martes",
+                2 => "miércoles",
+                3 => "jueves",
+                4 => "viernes",
+                5 => "sábado",
+                _ => "domingo",
+            };
+            format!("el {nombre}")
+        }
+        _ => format!("el {}", t.format("%-d/%-m/%Y")),
+    };
+    format!("últ. vez {dia} a la(s) {hora}")
+}
+
+/// Convierte un mensaje del historial en nuestro `Mensaje`.
+fn desde_historial(e: &mut estado::Estado, wmi: &wa::WebMessageInfo, grupo_o_estado: bool) -> Option<Mensaje> {
+    let key = wmi.key.as_option();
+    let id = key.and_then(|k| k.id.clone()).unwrap_or_default();
+    // Un mensaje eliminado para todos llega sin contenido y con stub REVOKE.
+    let (texto, media, eliminado) = match wmi.message.as_option() {
+        Some(msg) => {
+            let (t, m) = media::extraer(&id, msg)?;
+            (t, m, false)
+        }
+        None if !id.is_empty()
+            && matches!(wmi.message_stub_type, Some(wa::web_message_info::StubType::REVOKE)) =>
+        {
+            (String::new(), None, true)
+        }
+        None => return None,
+    };
+    let de_mi = key.and_then(|k| k.from_me).unwrap_or(false);
+    let mut autor_jid = String::new();
+    let mut autor = String::new();
+    if grupo_o_estado && !de_mi {
+        let p = wmi
+            .participant
+            .clone()
+            .or_else(|| key.and_then(|k| k.participant.clone()))
+            .unwrap_or_default();
+        if let Some(pn) = wmi.push_name.as_deref() {
+            e.poner_nombre(&p, pn, false);
+        }
+        autor_jid = e.normalizar(&p);
+        autor = e.nombre_de(&p);
+    } else if !de_mi && !grupo_o_estado {
+        // Chat individual: el push name del historial sirve de nombre si no está guardado.
+        if let (Some(pn), Some(chat)) = (wmi.push_name.as_deref(), key.and_then(|k| k.remote_jid.clone())) {
+            e.poner_nombre(&chat, pn, false);
+        }
+    }
+    let yo = e.datos.yo.clone();
+    let cita = wmi.message.as_option().and_then(|msg| extraer_cita(e, msg, &yo));
+    // Reacciones guardadas en el historial: la clave es la del mensaje de reacción
+    // (quién reaccionó), no la del mensaje reaccionado.
+    let reacciones: Vec<(String, String)> = wmi
+        .reactions
+        .iter()
+        .filter_map(|r| {
+            let emoji = r.text.clone().filter(|t| !t.is_empty())?;
+            let k = r.key.as_option()?;
+            let quien = if k.from_me.unwrap_or(false) {
+                String::new()
+            } else {
+                e.normalizar(k.participant.as_deref().or(k.remote_jid.as_deref())?)
+            };
+            Some((emoji, quien))
+        })
+        .collect();
+    let id_enlace = id.clone();
+    Some(Mensaje {
+        id,
+        de_mi,
+        autor,
+        autor_jid,
+        texto,
+        ts: wmi.message_timestamp.unwrap_or(0) as i64,
+        fallido: false,
+        media,
+        envio: if de_mi { nivel_envio(wmi.status) } else { 0 },
+        cita,
+        reacciones,
+        eliminado,
+        reenviado: wmi.message.as_option().map(nivel_reenvio).unwrap_or(0),
+        enlace: wmi.message.as_option().and_then(|m| media::extraer_enlace(&id_enlace, m)),
+        ..Default::default()
+    })
+}
+
+fn procesar_historial(estado: &Compartido, hs: &wa::HistorySync) {
+    let mut e = estado.lock().unwrap();
+    for m in &hs.phone_number_to_lid_mappings {
+        if let (Some(pn), Some(lid)) = (m.pn_jid.as_deref(), m.lid_jid.as_deref()) {
+            e.registrar_lid(lid, pn);
+        }
+    }
+    for p in &hs.pushnames {
+        if let (Some(id), Some(n)) = (p.id.as_deref(), p.pushname.as_deref()) {
+            e.poner_nombre(id, n, false);
+        }
+    }
+    for conv in &hs.conversations {
+        if let Some(pn) = conv.pn_jid.as_deref() {
+            e.registrar_lid(&conv.id, pn);
+        }
+        if let Some(lid) = conv.lid_jid.as_deref() {
+            e.registrar_lid(lid, &conv.id);
+        }
+        // Nombres de respaldo cuando no hay nombre guardado: el que muestra WhatsApp
+        // (display_name) o el nombre de usuario.
+        for n in [conv.display_name.as_deref(), conv.username.as_deref()].into_iter().flatten() {
+            let n = n.trim();
+            if !n.is_empty() {
+                let n = if conv.username.as_deref() == Some(n) && !n.starts_with('@') { format!("@{n}") } else { n.to_string() };
+                e.poner_nombre(&conv.id, &n, false);
+            }
+        }
+        let es_grupo = conv.id.ends_with("@g.us");
+        {
+            let chat = e.chat_mut(&conv.id);
+            if let Some(n) = conv.name.as_deref().filter(|n| !n.is_empty()) {
+                chat.nombre = Some(n.to_string());
+            }
+            if let Some(n) = conv.unread_count {
+                chat.no_leidos = n;
+            }
+            if let Some(ts) = conv.conversation_timestamp {
+                chat.ultimo_ts = chat.ultimo_ts.max(ts as i64);
+            }
+            if let Some(a) = conv.archived {
+                chat.archivado = a;
+            }
+            if let Some(p) = conv.pinned {
+                chat.fijado = p > 0;
+            }
+            if let Some(m) = conv.mute_end_time {
+                chat.silenciado = m as i64 > ahora() || m == u64::MAX;
+            }
+        }
+        for hm in &conv.messages {
+            let Some(wmi) = hm.message.as_option() else { continue };
+            if let Some(m) = desde_historial(&mut e, wmi, es_grupo) {
+                e.agregar(&conv.id, m, false);
+            }
+        }
+    }
+    // Estados (stories).
+    for wmi in &hs.status_v3_messages {
+        if let Some(m) = desde_historial(&mut e, wmi, true) {
+            e.agregar("status@broadcast", m, false);
+        }
+    }
+    // Registro de llamadas.
+    for c in &hs.call_log_records {
+        use wa::call_log_record::CallResult;
+        let jid = c
+            .group_jid
+            .clone()
+            .or_else(|| c.call_creator_jid.clone())
+            .or_else(|| c.participants.first().and_then(|p| p.user_jid.clone()))
+            .unwrap_or_default();
+        if jid.is_empty() {
+            continue;
+        }
+        let jid = e.normalizar(&jid);
+        let ts = c.start_time.unwrap_or(0);
+        let ts = if ts > 10_000_000_000 { ts / 1000 } else { ts };
+        e.agregar_llamada(Llamada {
+            jid,
+            ts,
+            entrante: c.is_incoming.unwrap_or(false),
+            video: c.is_video.unwrap_or(false),
+            perdida: matches!(c.call_result, Some(CallResult::MISSED) | Some(CallResult::REJECTED)),
+            duracion: c.duration.unwrap_or(0),
+        });
+    }
+    drop(e);
+    estado::redibujar();
+}
+
+/// Reacciones, mensajes eliminados para todos y mensajes editados.
+/// Devuelve `true` si el mensaje era de uno de esos tipos (ya quedó aplicado).
+fn manejar_control(estado: &Compartido, ctx: &MessageContext) -> bool {
+    let base = ctx.message.get_base_message();
+    let src = &ctx.info.source;
+    let chat = src.chat.to_non_ad_string();
+
+    if let Some(r) = base.reaction_message.as_option() {
+        if let Some(id) = r.key.as_option().and_then(|k| k.id.clone()) {
+            let emoji = r.text.clone().unwrap_or_default();
+            let mut e = estado.lock().unwrap();
+            let quien = if src.is_from_me { String::new() } else { e.normalizar(&src.sender.to_non_ad_string()) };
+            if !e.poner_reaccion(&chat, &id, &emoji, &quien) {
+                log::debug!("Reacción a un mensaje que no tengo: {id}");
+            }
+            drop(e);
+            estado::redibujar();
+        }
+        return true;
+    }
+
+    if let Some(p) = base.protocol_message.as_option() {
+        use wa::message::protocol_message::Type;
+        let id = p.key.as_option().and_then(|k| k.id.clone()).unwrap_or_default();
+        if id.is_empty() {
+            return true;
+        }
+        if matches!(p.r#type, Some(Type::REVOKE)) {
+            estado.lock().unwrap().marcar_eliminado(&chat, &id);
+            estado::redibujar();
+        } else if matches!(p.r#type, Some(Type::MESSAGE_EDIT)) || p.edited_message.as_option().is_some() {
+            if let Some((texto, _)) = p.edited_message.as_option().and_then(|m| media::extraer("", m)) {
+                estado.lock().unwrap().editar_texto(&chat, &id, &texto);
+                estado::redibujar();
+            }
+        }
+        // Otros mensajes de protocolo (claves, ajustes…) no se muestran.
+        return true;
+    }
+    false
+}
+
+fn manejar_mensaje(estado: &Compartido, ctx: &MessageContext) {
+    if manejar_control(estado, ctx) {
+        return;
+    }
+    let src = &ctx.info.source;
+    let id = ctx.info.id.to_string();
+    let Some((texto, media)) = media::extraer(&id, &ctx.message) else { return };
+    let chat = src.chat.to_non_ad_string();
+    let remitente = src.sender.to_non_ad_string();
+    let es_estado = chat == "status@broadcast";
+
+    let mut e = estado.lock().unwrap();
+    // Aprendemos la equivalencia lid <-> número cuando el servidor nos la da.
+    if !src.is_group && !es_estado {
+        let alt = if src.is_from_me { &src.recipient_alt } else { &src.sender_alt };
+        if let Some(a) = alt {
+            e.registrar_lid(&chat, &a.to_non_ad_string());
+        }
+    } else if let Some(a) = &src.sender_alt {
+        e.registrar_lid(&remitente, &a.to_non_ad_string());
+    }
+    if !src.is_from_me && !ctx.info.push_name.is_empty() {
+        e.poner_nombre(&remitente, &ctx.info.push_name, false);
+    }
+    let autor = if (src.is_group || es_estado) && !src.is_from_me {
+        e.nombre_de(&remitente)
+    } else {
+        String::new()
+    };
+    let yo = e.datos.yo.clone();
+    let cita = extraer_cita(&e, &ctx.message, &yo);
+    let id_enlace = id.clone();
+    let m = Mensaje {
+        id,
+        de_mi: src.is_from_me,
+        autor,
+        autor_jid: e.normalizar(&remitente),
+        texto,
+        ts: ctx.info.timestamp.as_secs(),
+        fallido: false,
+        media,
+        envio: if src.is_from_me { 1 } else { 0 },
+        cita,
+        reenviado: nivel_reenvio(&ctx.message),
+        enlace: media::extraer_enlace(&id_enlace, &ctx.message),
+        ..Default::default()
+    };
+    e.agregar(&chat, m, !es_estado);
+    drop(e);
+    estado::redibujar();
+}
+
+fn atender(
+    cmd: Comando,
+    client: &Arc<Client>,
+    estado: &Compartido,
+    limite_avatares: &Arc<tokio::sync::Semaphore>,
+) {
+    let client = client.clone();
+    let estado = estado.clone();
+    match cmd {
+        Comando::Enviar { chat, texto, cita } => {
+            tokio::spawn(async move { enviar(client, estado, chat, texto, cita).await });
+        }
+        Comando::CargarImagen { id, media: m, clave, max } => {
+            tokio::spawn(async move {
+                let res = match media::obtener_o_resubir(&client, &estado, &id, &m).await {
+                    Ok(b) => tokio::task::spawn_blocking(move || match media::decodificar_animacion(&b, max) {
+                        Some(cuadros) => Some(Err(cuadros)),
+                        None => media::decodificar_imagen(&b, max).map(Ok),
+                    })
+                    .await
+                    .ok()
+                    .flatten(),
+                    Err(err) => {
+                        log::warn!("{err}");
+                        None
+                    }
+                };
+                let mut e = estado.lock().unwrap();
+                e.descargando.remove(&id);
+                match res {
+                    Some(Ok(img)) => e.imagenes_listas.push((clave, img)),
+                    Some(Err(cuadros)) => e.animaciones_listas.push((clave, cuadros)),
+                    None => {
+                        e.imagenes_fallidas.insert(clave);
+                    }
+                }
+                drop(e);
+                estado::redibujar();
+            });
+        }
+        Comando::Reproducir { id, media: m } => {
+            tokio::spawn(async move {
+                let res = match media::obtener_o_resubir(&client, &estado, &id, &m).await {
+                    Ok(b) => tokio::task::spawn_blocking(move || media::decodificar_opus(&b))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string())),
+                    Err(err) => Err(err),
+                };
+                let mut e = estado.lock().unwrap();
+                e.descargando.remove(&id);
+                match res {
+                    Ok((muestras, canales)) => {
+                        e.audio_listo = Some(AudioListo { id, muestras, canales, frecuencia: 48_000 })
+                    }
+                    Err(err) => {
+                        log::warn!("Audio {id}: {err}");
+                        // Formato que no sabemos decodificar: lo abrimos con el sistema.
+                        let ruta = media::ruta_cache(&id, &m);
+                        if m.tipo == TipoMedia::Audio && ruta.exists() {
+                            let _ = open::that_detached(ruta);
+                        } else {
+                            e.aviso = Some(err);
+                        }
+                    }
+                }
+                drop(e);
+                estado::redibujar();
+            });
+        }
+        Comando::Abrir { id, media: m } => {
+            tokio::spawn(async move {
+                let res = media::obtener_o_resubir(&client, &estado, &id, &m).await;
+                let mut e = estado.lock().unwrap();
+                e.descargando.remove(&id);
+                match res {
+                    Ok(bytes) => {
+                        let ruta = if m.tipo == TipoMedia::Documento {
+                            let dir = dirs::download_dir().unwrap_or_else(estado::dir_datos);
+                            let r = dir.join(estado::seguro(&m.nombre));
+                            let _ = std::fs::write(&r, &bytes);
+                            r
+                        } else {
+                            media::ruta_cache(&id, &m)
+                        };
+                        if let Err(err) = open::that_detached(&ruta) {
+                            e.aviso = Some(format!("No se pudo abrir: {err}"));
+                        }
+                    }
+                    Err(err) => e.aviso = Some(err),
+                }
+                drop(e);
+                estado::redibujar();
+            });
+        }
+        Comando::Avatar { jid } => {
+            let limite = limite_avatares.clone();
+            tokio::spawn(async move {
+                let Ok(_permiso) = limite.acquire_owned().await else { return };
+                let foto_canal = jid.ends_with("@newsletter").then(|| {
+                    let e = estado.lock().unwrap();
+                    e.datos
+                        .chats
+                        .get(&jid)
+                        .map(|c| c.foto.clone())
+                        .filter(|f| !f.is_empty())
+                        .or_else(|| e.directorio.iter().find(|d| d.jid == jid).map(|d| d.foto.clone()))
+                        .unwrap_or_default()
+                });
+                let res = match foto_canal {
+                    Some(f) if f.is_empty() => Ok(false),
+                    Some(f) => media::bajar_url(&f, &jid).await,
+                    None => media::bajar_avatar(&client, &jid).await,
+                };
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let nuevo = match res {
+                    Ok(true) => Avatar::Listo,
+                    Ok(false) => Avatar::Ninguno,
+                    Err(err) => {
+                        log::warn!("Foto de perfil de {jid}: {err}");
+                        Avatar::Error(std::time::Instant::now())
+                    }
+                };
+                estado.lock().unwrap().avatares.insert(jid, nuevo);
+                estado::redibujar();
+            });
+        }
+        Comando::MarcarLeido { chat, mensajes } => {
+            tokio::spawn(async move {
+                let Ok(chat_jid) = chat.parse::<Jid>() else { return };
+                let es_grupo = chat.ends_with("@g.us");
+                // Agrupamos por autor (en grupos hay que indicar quién lo envió).
+                let mut por_autor: std::collections::HashMap<String, Vec<String>> = Default::default();
+                for (id, autor) in mensajes {
+                    por_autor.entry(if es_grupo { autor } else { String::new() }).or_default().push(id);
+                }
+                for (autor, ids) in por_autor {
+                    let refs: Vec<&str> = ids.iter().map(|s| s.as_str()).collect();
+                    let remitente = autor.parse::<Jid>().ok();
+                    if let Err(err) = client.mark_as_read(&chat_jid, remitente.as_ref(), &refs).await {
+                        log::warn!("No se pudo marcar como leído: {err}");
+                    }
+                }
+            });
+        }
+        Comando::EnviarArchivo { chat, ruta, como_documento, texto } => {
+            tokio::spawn(async move {
+                let res = media::enviar_archivo(&client, &chat, &ruta, como_documento, &texto).await;
+                let mut e = estado.lock().unwrap();
+                match res {
+                    Ok((id, m)) => e.agregar(&chat, mensaje_propio(id, texto, Some(m), None, true), false),
+                    Err(err) => e.aviso = Some(err),
+                }
+                drop(e);
+                estado::redibujar();
+            });
+        }
+        Comando::Historial { chat, anteriores } => {
+            tokio::spawn(async move { pedir_historial(client, estado, chat, anteriores).await });
+        }
+        Comando::AccionChat { chat, accion } => {
+            tokio::spawn(async move {
+                let Ok(jid) = chat.parse::<Jid>() else { return };
+                let a = client.chat_actions();
+                let res = match accion {
+                    AccionChat::Archivar(true) => a.archive_chat(&jid, None).await,
+                    AccionChat::Archivar(false) => a.unarchive_chat(&jid, None).await,
+                    AccionChat::Fijar(true) => a.pin_chat(&jid).await,
+                    AccionChat::Fijar(false) => a.unpin_chat(&jid).await,
+                    AccionChat::Silenciar(true) => a.mute_chat(&jid).await,
+                    AccionChat::Silenciar(false) => a.unmute_chat(&jid).await,
+                    AccionChat::Restringir(true) => a.lock_chat(&jid).await,
+                    AccionChat::Restringir(false) => a.unlock_chat(&jid).await,
+                    AccionChat::MarcarLeido(leido) => a.mark_chat_as_read(&jid, leido, None).await,
+                };
+                if let Err(err) = res {
+                    estado.lock().unwrap().aviso = Some(format!("No se pudo aplicar el cambio: {err}"));
+                    estado::redibujar();
+                }
+            });
+        }
+        Comando::CanalMensajes { jid } => {
+            tokio::spawn(async move { cargar_canal(client, estado, jid).await });
+        }
+        Comando::SeguirCanal { jid, seguir } => {
+            tokio::spawn(async move {
+                let Ok(j) = jid.parse::<Jid>() else { return };
+                let res = if seguir {
+                    client.newsletter().join(&j).await.map(Some)
+                } else {
+                    client.newsletter().leave(&j).await.map(|_| None)
+                };
+                let mut e = estado.lock().unwrap();
+                match res {
+                    Ok(Some(meta)) => {
+                        guardar_canal(&mut e, &meta);
+                        e.directorio.retain(|d| d.jid != jid);
+                        e.aviso = Some(format!("Ahora sigues {}", meta.name));
+                    }
+                    Ok(None) => {
+                        e.datos.chats.remove(&jid);
+                        e.sucio = true;
+                        e.aviso = Some("Dejaste de seguir el canal".into());
+                    }
+                    Err(err) => e.aviso = Some(format!("No se pudo: {err}")),
+                }
+                drop(e);
+                estado::redibujar();
+            });
+        }
+        Comando::CrearCanal { nombre, descripcion } => {
+            tokio::spawn(async move {
+                let desc = (!descripcion.trim().is_empty()).then_some(descripcion.trim());
+                let res = client.newsletter().create(nombre.trim(), desc).await;
+                let mut e = estado.lock().unwrap();
+                match res {
+                    Ok(meta) => {
+                        guardar_canal(&mut e, &meta);
+                        e.aviso = Some(format!("Canal \"{}\" creado", meta.name));
+                    }
+                    Err(err) => e.aviso = Some(format!("No se pudo crear el canal: {err}")),
+                }
+                drop(e);
+                estado::redibujar();
+            });
+        }
+        Comando::Directorio => {
+            tokio::spawn(async move { cargar_directorio(client, estado).await });
+        }
+        Comando::NuevoQr | Comando::CerrarSesion => {}
+
+        // ---- Mensajes ----
+        Comando::Reaccionar { chat, id, autor_jid, de_mi, emoji } => {
+            // Primero en pantalla; luego al servidor.
+            let autor_jid = {
+                let mut e = estado.lock().unwrap();
+                e.poner_reaccion(&chat, &id, &emoji, "");
+                autor_guardado(&e, &chat, &id, autor_jid)
+            };
+            estado::redibujar();
+            lanzar(estado, "No se pudo enviar la reacción", async move {
+                let r = RefMensaje::nueva(&chat, &id, &autor_jid, de_mi)?;
+                client.send_reaction(&r.referencia()?, &emoji).await.map_err(texto_error)?;
+                Ok(())
+            });
+        }
+        Comando::EliminarMensaje { chat, id, autor_jid, de_mi, para_todos } => {
+            let (autor_jid, ts) = {
+                let e = estado.lock().unwrap();
+                let ts = e.mensaje(&chat, &id).map(|m| m.ts).filter(|t| *t > 0);
+                (autor_guardado(&e, &chat, &id, autor_jid), ts)
+            };
+            if !para_todos {
+                // "Eliminar para mí" se aplica al instante.
+                estado.lock().unwrap().quitar_mensaje(&chat, &id);
+                estado::redibujar();
+            }
+            let e2 = estado.clone();
+            lanzar(estado, "No se pudo eliminar el mensaje", async move {
+                let r = RefMensaje::nueva(&chat, &id, &autor_jid, de_mi)?;
+                if para_todos {
+                    client.revoke_message(&r.referencia()?).await.map_err(texto_error)?;
+                    e2.lock().unwrap().marcar_eliminado(&chat, &id);
+                    estado::redibujar();
+                } else {
+                    client
+                        .chat_actions()
+                        .delete_message_for_me(&r.referencia()?, true, ts)
+                        .await
+                        .map_err(texto_error)?;
+                }
+                Ok(())
+            });
+        }
+        Comando::EditarMensaje { chat, id, texto } => {
+            estado.lock().unwrap().editar_texto(&chat, &id, &texto);
+            estado::redibujar();
+            lanzar(estado, "No se pudo editar el mensaje", async move {
+                let r = RefMensaje::nueva(&chat, &id, "", true)?;
+                let pedido = EditRequest::new(r.referencia()?, wa::Message::text(texto));
+                client.edit_message(pedido).await.map_err(texto_error)?;
+                Ok(())
+            });
+        }
+        Comando::Descargar { id, media: md, clave } => {
+            tokio::spawn(async move {
+                let res = media::obtener_o_resubir(&client, &estado, &id, &md).await;
+                let mut e = estado.lock().unwrap();
+                e.descargando.remove(&id);
+                if let Err(err) = res {
+                    log::warn!("Descargar {id}: {err}");
+                    e.imagenes_fallidas.insert(clave);
+                    e.aviso = Some(err);
+                }
+                drop(e);
+                estado::redibujar();
+            });
+        }
+        Comando::EnviarSticker { chat, media: md, origen } => {
+            let e2 = estado.clone();
+            lanzar(estado, "No se pudo enviar el sticker", async move {
+                let falso = Mensaje { media: Some(md.clone()), ..Default::default() };
+                let msg = mensaje_para_reenviar(&falso)?;
+                let j = parsear(&chat)?;
+                let r = client.send_message(j, msg).await.map_err(texto_error)?;
+                let nuevo = r.message_id.to_string();
+                let _ = std::fs::copy(media::ruta_cache(&origen, &md), media::ruta_cache(&nuevo, &md));
+                let m = mensaje_propio(nuevo, String::new(), Some(md), None, true);
+                e2.lock().unwrap().agregar(&chat, m, false);
+                estado::redibujar();
+                Ok(())
+            });
+        }
+        Comando::Reenviar { chat, id, destinos } => {
+            let e2 = estado.clone();
+            lanzar(estado, "No se pudo reenviar", async move { reenviar(client, e2, chat, id, destinos).await });
+        }
+        Comando::Destacar { chat, id, autor_jid, de_mi, destacar } => {
+            let autor_jid = {
+                let mut e = estado.lock().unwrap();
+                e.poner_destacado(&chat, &id, destacar);
+                autor_guardado(&e, &chat, &id, autor_jid)
+            };
+            estado::redibujar();
+            lanzar(estado, "No se pudo destacar el mensaje", async move {
+                let r = RefMensaje::nueva(&chat, &id, &autor_jid, de_mi)?;
+                let a = client.chat_actions();
+                let res = if destacar {
+                    a.star_message(&r.referencia()?).await
+                } else {
+                    a.unstar_message(&r.referencia()?).await
+                };
+                res.map_err(texto_error)
+            });
+        }
+
+        // ---- Chats y contactos ----
+        Comando::Bloquear { jid, bloquear } => {
+            let e2 = estado.clone();
+            let prefijo = if bloquear { "No se pudo bloquear" } else { "No se pudo desbloquear" };
+            lanzar(estado, prefijo, async move {
+                let j = parsear(&jid)?;
+                let b = client.blocking();
+                let res = if bloquear { b.block(&j).await } else { b.unblock(&j).await };
+                res.map_err(texto_error)?;
+                let mut g = e2.lock().unwrap();
+                let e = &mut *g;
+                let n = e.normalizar(&jid);
+                e.bloqueados.retain(|x| *x != n);
+                if bloquear {
+                    e.bloqueados.push(n.clone());
+                }
+                e.info_contactos.entry(n).or_default().bloqueado = bloquear;
+                drop(g);
+                estado::redibujar();
+                Ok(())
+            });
+        }
+        Comando::VaciarChat { chat } => {
+            // Como WhatsApp: se conservan los mensajes destacados.
+            estado.lock().unwrap().vaciar_hasta(&chat, i64::MAX, true);
+            estado::redibujar();
+            lanzar(estado, "No se pudo vaciar el chat", async move {
+                let j = parsear(&chat)?;
+                client
+                    .chat_actions()
+                    .clear_chat_with_options(&j, whatsapp_rust::ClearChatOptions::default(), None)
+                    .await
+                    .map_err(texto_error)
+            });
+        }
+        Comando::EliminarChat { chat } => {
+            estado.lock().unwrap().borrar_chat_hasta(&chat, i64::MAX);
+            estado::redibujar();
+            lanzar(estado, "No se pudo eliminar el chat", async move {
+                let j = parsear(&chat)?;
+                client.chat_actions().delete_chat(&j, true, None).await.map_err(texto_error)
+            });
+        }
+        Comando::InfoContacto { jid } => {
+            let e2 = estado.clone();
+            lanzar(estado, "No se pudo cargar la info. del contacto", async move {
+                let j = parsear(&jid)?;
+                let info = client.contacts().get_user_info(std::slice::from_ref(&j)).await.map_err(texto_error)?;
+                let bloqueados = client.blocking().get_blocklist().await.ok();
+                let mut g = e2.lock().unwrap();
+                let e = &mut *g;
+                let n = e.normalizar(&jid);
+                if let Some(lista) = bloqueados {
+                    let lista: Vec<String> = lista.iter().map(|b| e.normalizar(&b.jid.to_non_ad_string())).collect();
+                    e.bloqueados = lista;
+                }
+                let bloqueado = e.bloqueados.contains(&n);
+                let ficha = e.info_contactos.entry(n).or_default();
+                if let Some(u) = info.values().next() {
+                    ficha.info = u.status.clone().unwrap_or_default();
+                    ficha.empresa = u.is_business;
+                }
+                ficha.bloqueado = bloqueado;
+                drop(g);
+                estado::redibujar();
+                Ok(())
+            });
+        }
+        Comando::InfoGrupo { jid } => {
+            let e2 = estado.clone();
+            lanzar(estado, "No se pudo cargar la info. del grupo", async move {
+                let j = parsear(&jid)?;
+                let grupos = client.groups();
+                let mut meta = grupos.fetch_metadata(&j).await.map_err(texto_error)?;
+                grupos.resolve_participant_addresses(&mut meta).await;
+                let sin_nombre: Vec<Jid> = {
+                let mut g = e2.lock().unwrap();
+                let e = &mut *g;
+                for p in &meta.participants {
+                    let lid = p.lid.as_ref().or(p.jid.is_lid().then_some(&p.jid));
+                    if let (Some(lid), Some(pn)) = (lid, p.phone_number.as_ref()) {
+                        e.registrar_lid(&lid.to_non_ad_string(), &pn.to_non_ad_string());
+                    }
+                    // Nombre de usuario como respaldo (lo que muestra WhatsApp si no está guardado).
+                    if let Some(u) = p.username.as_deref().filter(|u| !u.is_empty()) {
+                        e.poner_nombre(&p.jid.to_non_ad_string(), &format!("@{u}"), false);
+                    }
+                }
+                let participantes: Vec<(String, bool)> = meta
+                    .participants
+                    .iter()
+                    .map(|p| (e.normalizar(&p.phone_number.as_ref().unwrap_or(&p.jid).to_non_ad_string()), p.is_admin()))
+                    .collect();
+                let creador = meta
+                    .creator_pn
+                    .as_ref()
+                    .or(meta.creator.as_ref())
+                    .map(|c| e.normalizar(&c.to_non_ad_string()))
+                    .unwrap_or_default();
+                let info = estado::InfoGrupo {
+                    asunto: meta.subject.clone().unwrap_or_default(),
+                    descripcion: meta.description.clone().unwrap_or_default(),
+                    participantes,
+                    creado: meta.creation_time.unwrap_or(0) as i64,
+                    creador,
+                    solo_admins_envian: meta.is_announcement,
+                    solo_admins_editan: meta.is_locked,
+                };
+                if !info.asunto.is_empty() {
+                    e.chat_mut(&jid).nombre = Some(info.asunto.clone());
+                }
+                // Participantes que siguen siendo solo un LID sin nombre: preguntamos al servidor.
+                let sin_nombre: Vec<Jid> = info
+                    .participantes
+                    .iter()
+                    .filter(|(j, _)| j.ends_with("@lid") && !e.datos.nombres.contains_key(j))
+                    .filter_map(|(j, _)| j.parse::<Jid>().ok())
+                    .collect();
+                e.info_grupos.insert(jid.clone(), info);
+                sin_nombre
+                };
+                estado::redibujar();
+                for lote in sin_nombre.chunks(50) {
+                    if let Ok(res) = client.contacts().get_user_info(lote).await {
+                        let mut e = e2.lock().unwrap();
+                        for (j, u) in res {
+                            let lid = j.to_non_ad_string();
+                            if let Some(pn) = &u.pn_jid {
+                                e.registrar_lid(&lid, &pn.to_non_ad_string());
+                            }
+                            if let Some(n) = u.username.as_deref() {
+                                e.poner_nombre(&lid, &format!("@{n}"), false);
+                            }
+                        }
+                        // Los participantes guardados por LID pasan a su número si ya lo sabemos.
+                        let normal: Vec<(String, bool)> = e
+                            .info_grupos
+                            .get(&jid)
+                            .map(|g| g.participantes.iter().map(|(x, a)| (e.normalizar(x), *a)).collect())
+                            .unwrap_or_default();
+                        if let Some(g) = e.info_grupos.get_mut(&jid) {
+                            g.participantes = normal;
+                        }
+                        e.sucio = true;
+                    }
+                }
+                estado::redibujar();
+                Ok(())
+            });
+        }
+        Comando::SalirGrupo { jid } => {
+            let e2 = estado.clone();
+            lanzar(estado, "No se pudo salir del grupo", async move {
+                let j = parsear(&jid)?;
+                client.groups().leave(j).await.map_err(texto_error)?;
+                avisar(&e2, "Saliste del grupo".into());
+                Ok(())
+            });
+        }
+        Comando::CrearGrupo { nombre, participantes } => {
+            let e2 = estado.clone();
+            lanzar(estado, "No se pudo crear el grupo", async move {
+                let nombre = nombre.trim().to_string();
+                let mut miembros = Vec::new();
+                for p in &participantes {
+                    miembros.push(whatsapp_rust::GroupParticipantOptions::new(parsear(p)?));
+                }
+                let opciones = whatsapp_rust::GroupCreateOptions::new(nombre.clone()).with_participants(miembros);
+                let res = client.groups().create_group(opciones).await.map_err(texto_error)?;
+                let gid = res.metadata.id.to_non_ad_string();
+                let mut e = e2.lock().unwrap();
+                let c = e.chat_mut(&gid);
+                c.nombre = Some(nombre.clone());
+                c.ultimo_ts = ahora();
+                e.aviso = Some(format!("Se creó el grupo \"{nombre}\""));
+                drop(e);
+                estado::redibujar();
+                Ok(())
+            });
+        }
+        Comando::Escribiendo { chat, escribiendo } => {
+            tokio::spawn(async move {
+                let Ok(j) = chat.parse::<Jid>() else { return };
+                let cs = client.chatstate();
+                let res = if escribiendo { cs.send_composing(&j).await } else { cs.send_paused(&j).await };
+                if let Err(err) = res {
+                    log::debug!("No se pudo enviar \"escribiendo\": {err}");
+                }
+            });
+        }
+        Comando::SuscribirPresencia { jid } => {
+            tokio::spawn(async move {
+                let Ok(j) = jid.parse::<Jid>() else { return };
+                if let Err(err) = client.presence().subscribe(j).await {
+                    log::debug!("No se pudo suscribir a la presencia de {jid}: {err}");
+                }
+            });
+        }
+        Comando::MensajesTemporales { chat, segundos } => {
+            let e2 = estado.clone();
+            lanzar(estado, "No se pudieron cambiar los mensajes temporales", async move {
+                let j = parsear(&chat)?;
+                if chat.ends_with("@g.us") {
+                    client.groups().set_ephemeral(j, segundos).await.map_err(texto_error)?;
+                } else {
+                    client.set_chat_disappearing_timer(j, segundos).await.map_err(texto_error)?;
+                }
+                let texto = if segundos == 0 {
+                    "Desactivaste los mensajes temporales"
+                } else {
+                    "Activaste los mensajes temporales"
+                };
+                avisar(&e2, texto.into());
+                Ok(())
+            });
+        }
+
+        // ---- Perfil y privacidad ----
+        Comando::CambiarNombre { nombre } => {
+            let e2 = estado.clone();
+            lanzar(estado, "No se pudo cambiar el nombre", async move {
+                let nombre = nombre.trim().to_string();
+                let _ = client.profile().set_push_name(&nombre).await.map_err(texto_error)?;
+                let mut e = e2.lock().unwrap();
+                e.datos.mi_nombre = nombre;
+                e.sucio = true;
+                drop(e);
+                estado::redibujar();
+                Ok(())
+            });
+        }
+        Comando::CambiarInfo { texto } => {
+            let e2 = estado.clone();
+            lanzar(estado, "No se pudo cambiar la info.", async move {
+                let texto = texto.trim().to_string();
+                let p = client.profile();
+                let res = if texto.is_empty() {
+                    p.clear_text_status().await
+                } else {
+                    p.set_text_status(&texto, None, whatsapp_rust::TextStatusExpiry::Never).await
+                };
+                res.map_err(texto_error)?;
+                let mut e = e2.lock().unwrap();
+                let yo = e.datos.yo.clone();
+                if !yo.is_empty() {
+                    e.info_contactos.entry(yo).or_default().info = texto;
+                }
+                drop(e);
+                estado::redibujar();
+                Ok(())
+            });
+        }
+        Comando::CambiarFotoPerfil { ruta } => {
+            let e2 = estado.clone();
+            lanzar(estado, "No se pudo cambiar la foto de perfil", async move {
+                // WhatsApp usa fotos cuadradas de 640×640 en JPEG.
+                let jpeg = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+                    let datos = std::fs::read(&ruta).map_err(|e| format!("no se pudo leer la imagen ({e})"))?;
+                    let img = image::load_from_memory(&datos).map_err(|e| format!("imagen no válida ({e})"))?;
+                    let img = img.resize_to_fill(640, 640, image::imageops::FilterType::Triangle);
+                    let mut out = std::io::Cursor::new(Vec::new());
+                    img.to_rgb8().write_to(&mut out, image::ImageFormat::Jpeg).map_err(texto_error)?;
+                    Ok(out.into_inner())
+                })
+                .await
+                .map_err(texto_error)??;
+                client.profile().set_profile_picture(jpeg).await.map_err(texto_error)?;
+                // Que la interfaz vuelva a bajar mi foto.
+                let mut e = e2.lock().unwrap();
+                let yo = e.datos.yo.clone();
+                if !yo.is_empty() {
+                    let _ = std::fs::remove_file(estado::ruta_avatar(&yo));
+                    e.avatares.remove(&yo);
+                }
+                drop(e);
+                estado::redibujar();
+                Ok(())
+            });
+        }
+        Comando::LeerPrivacidad => {
+            let e2 = estado.clone();
+            lanzar(estado, "No se pudieron leer los ajustes de privacidad", async move {
+                let ajustes = client.fetch_privacy_settings().await.map_err(texto_error)?;
+                let mut e = e2.lock().unwrap();
+                for s in &ajustes.settings {
+                    e.privacidad.insert(s.category.as_str().to_string(), s.value.as_str().to_string());
+                }
+                drop(e);
+                estado::redibujar();
+                Ok(())
+            });
+        }
+        Comando::CambiarPrivacidad { ajuste, valor } => {
+            use whatsapp_rust::wacore::iq::privacy::{PrivacyCategory, PrivacyValue};
+            let e2 = estado.clone();
+            lanzar(estado, "No se pudo cambiar el ajuste de privacidad", async move {
+                let categoria = PrivacyCategory::from(ajuste.as_str());
+                let v = PrivacyValue::from(valor.as_str());
+                if !categoria.is_valid_value(&v) {
+                    return Err(format!("valor \"{valor}\" no válido para \"{ajuste}\""));
+                }
+                client.set_privacy_setting(categoria, v).await.map_err(texto_error)?;
+                e2.lock().unwrap().privacidad.insert(ajuste, valor);
+                estado::redibujar();
+                Ok(())
+            });
+        }
+        Comando::LeerBloqueados => {
+            let e2 = estado.clone();
+            lanzar(estado, "No se pudo cargar la lista de bloqueados", async move {
+                let lista = client.blocking().get_blocklist().await.map_err(texto_error)?;
+                let mut e = e2.lock().unwrap();
+                let jids: Vec<String> = lista.iter().map(|b| e.normalizar(&b.jid.to_non_ad_string())).collect();
+                for j in &jids {
+                    e.info_contactos.entry(j.clone()).or_default().bloqueado = true;
+                }
+                e.bloqueados = jids;
+                drop(e);
+                estado::redibujar();
+                Ok(())
+            });
+        }
+        Comando::Llamar { jid, video } => {
+            let e2 = estado.clone();
+            lanzar(estado, "No se pudo llamar", async move { llamadas::llamar(client, e2, jid, video).await });
+        }
+        Comando::Contestar => {
+            let e2 = estado.clone();
+            lanzar(estado, "No se pudo contestar", async move { llamadas::contestar(client, e2).await });
+        }
+        Comando::Rechazar => {
+            let e2 = estado.clone();
+            lanzar(estado, "No se pudo rechazar", async move { llamadas::rechazar(client, e2).await });
+        }
+        Comando::Colgar => {
+            let e2 = estado.clone();
+            lanzar(estado, "No se pudo colgar", async move { llamadas::colgar(client, e2).await });
+        }
+        Comando::SilenciarLlamada(s) => {
+            let e2 = estado.clone();
+            lanzar(estado, "No se pudo silenciar", async move { llamadas::silenciar(e2, s).await });
+        }
+        Comando::EstadoMedia { ruta, texto } => {
+            let e2 = estado.clone();
+            {
+                let mut e = estado.lock().unwrap();
+                e.aviso = Some("Publicando estado…".into());
+            }
+            estado::redibujar();
+            lanzar(estado, "No se pudo publicar el estado", async move {
+                publicar_estado_media(client, e2.clone(), ruta, texto).await?;
+                e2.lock().unwrap().aviso = Some("Estado publicado".into());
+                estado::redibujar();
+                Ok(())
+            });
+        }
+        Comando::EstadoTexto { texto, color_argb } => {
+            let e2 = estado.clone();
+            lanzar(estado, "No se pudo publicar el estado", async move { publicar_estado(client, e2, texto, color_argb).await });
+        }
+        // Por si se añaden comandos nuevos al contrato antes de implementarlos aquí.
+        #[allow(unreachable_patterns)]
+        _ => log::warn!("Comando todavía no implementado"),
+    }
+}
+
+/// Ejecuta una tarea de red; si falla, muestra el error como aviso ("prefijo: error").
+fn lanzar<F>(estado: Compartido, prefijo: &'static str, tarea: F)
+where
+    F: std::future::Future<Output = Result<(), String>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        if let Err(err) = tarea.await {
+            log::warn!("{prefijo}: {err}");
+            avisar(&estado, format!("{prefijo}: {err}"));
+        }
+    });
+}
+
+fn avisar(estado: &Compartido, texto: String) {
+    estado.lock().unwrap().aviso = Some(texto);
+    estado::redibujar();
+}
+
+fn texto_error<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+fn parsear(jid: &str) -> Result<Jid, String> {
+    jid.parse::<Jid>().map_err(|_| format!("identificador no válido: {jid}"))
+}
+
+/// Autor de un mensaje: el que manda la interfaz o, si viene vacío, el guardado.
+fn autor_guardado(e: &estado::Estado, chat: &str, id: &str, autor_jid: String) -> String {
+    if !autor_jid.is_empty() {
+        return autor_jid;
+    }
+    e.mensaje(chat, id).map(|m| m.autor_jid.clone()).unwrap_or_default()
+}
+
+/// Lo necesario para armar un `MessageRef` (que solo toma prestado).
+struct RefMensaje {
+    chat: Jid,
+    id: MessageId,
+    autor: Option<Jid>,
+    de_mi: bool,
+}
+
+impl RefMensaje {
+    fn nueva(chat: &str, id: &str, autor_jid: &str, de_mi: bool) -> Result<Self, String> {
+        let chat = parsear(chat)?;
+        let id = MessageId::new(id).map_err(texto_error)?;
+        // En grupos el autor es obligatorio si el mensaje no es mío.
+        let autor = if de_mi || autor_jid.is_empty() { None } else { autor_jid.parse::<Jid>().ok() };
+        Ok(Self { chat, id, autor, de_mi })
+    }
+
+    fn referencia(&self) -> Result<MessageRef<'_>, String> {
+        MessageRef::new(&self.chat, self.id.clone(), self.autor.as_ref(), self.de_mi).map_err(texto_error)
+    }
+}
+
+/// base64 estándar → hexadecimal (para el filehash de los stickers).
+fn base64_a_hex(b64: &str) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bits: u32 = 0;
+    let mut n = 0;
+    let mut out = String::new();
+    for c in b64.bytes() {
+        let Some(v) = T.iter().position(|&x| x == c).or_else(|| match c { b'-' => Some(62), b'_' => Some(63), _ => None }) else { continue };
+        bits = (bits << 6) | v as u32;
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            out.push_str(&format!("{:02x}", (bits >> n) & 0xff));
+        }
+    }
+    out
+}
+
+fn desde_hex(s: &str) -> Vec<u8> {
+    (0..s.len() / 2)
+        .filter_map(|i| s.get(i * 2..i * 2 + 2).and_then(|x| u8::from_str_radix(x, 16).ok()))
+        .collect()
+}
+
+/// Rearma el mensaje original (texto o archivo ya subido al CDN) para reenviarlo.
+fn mensaje_para_reenviar(m: &Mensaje) -> Result<wa::Message, String> {
+    let mut w = wa::Message::default();
+    let Some(me) = &m.media else {
+        if m.texto.is_empty() {
+            return Err("el mensaje está vacío".into());
+        }
+        w.conversation = Some(m.texto.clone());
+        return Ok(w);
+    };
+    let sin_cifrar = me.media_key.is_empty() && me.tipo == TipoMedia::Sticker;
+    if (me.media_key.is_empty() && !sin_cifrar) || me.direct_path.is_empty() {
+        return Err("este archivo ya no está disponible".into());
+    }
+    let mime = if !me.mimetype.is_empty() {
+        me.mimetype.clone()
+    } else {
+        match me.tipo {
+            TipoMedia::Imagen => "image/jpeg",
+            TipoMedia::Sticker => "image/webp",
+            TipoMedia::NotaVoz => "audio/ogg; codecs=opus",
+            TipoMedia::Audio => "audio/mpeg",
+            TipoMedia::Video => "video/mp4",
+            TipoMedia::Documento => "application/octet-stream",
+        }
+        .to_string()
+    };
+    let pie = (!m.texto.is_empty()).then(|| m.texto.clone());
+    let miniatura = std::fs::read(estado::ruta_miniatura(&m.id)).ok();
+    macro_rules! comunes {
+        ($x:ident) => {
+            $x.url = Some(format!("https://mmg.whatsapp.net{}", me.direct_path));
+            $x.direct_path = Some(me.direct_path.clone());
+            $x.media_key = (!me.media_key.is_empty()).then(|| desde_hex(&me.media_key));
+            $x.file_enc_sha256 = (!me.file_enc_sha256.is_empty()).then(|| desde_hex(&me.file_enc_sha256));
+            $x.file_sha256 = Some(desde_hex(&me.file_sha256));
+            $x.file_length = Some(me.file_length);
+            $x.mimetype = Some(mime.clone());
+        };
+    }
+    match me.tipo {
+        TipoMedia::Imagen => {
+            let mut x = wa::message::ImageMessage::default();
+            comunes!(x);
+            x.width = (me.ancho > 0).then_some(me.ancho);
+            x.height = (me.alto > 0).then_some(me.alto);
+            x.caption = pie;
+            x.jpeg_thumbnail = miniatura;
+            w.image_message = MessageField::some(x);
+        }
+        TipoMedia::Sticker => {
+            let mut x = wa::message::StickerMessage::default();
+            comunes!(x);
+            x.width = (me.ancho > 0).then_some(me.ancho);
+            x.height = (me.alto > 0).then_some(me.alto);
+            x.is_animated = Some(me.animado);
+            if sin_cifrar {
+                let mut dom = wa::MediaDomainInfo::default();
+                dom.media_key_domain = Some(wa::MediaKeyDomain::MEDIA_KEY_DOMAIN_NON_E2EE);
+                let mut ci = wa::ContextInfo::default();
+                ci.media_domain_info = MessageField::some(dom);
+                x.context_info = MessageField::some(ci);
+            }
+            // Sticker con sonido: el audio va dentro del sticker.
+            if let Some(au) = me.sonido.as_deref() {
+                let mut a = wa::message::AudioMessage::default();
+                a.direct_path = Some(au.direct_path.clone());
+                a.media_key = (!au.media_key.is_empty()).then(|| desde_hex(&au.media_key));
+                a.file_enc_sha256 = (!au.file_enc_sha256.is_empty()).then(|| desde_hex(&au.file_enc_sha256));
+                a.file_sha256 = Some(desde_hex(&au.file_sha256));
+                a.file_length = Some(au.file_length);
+                a.seconds = (au.segundos > 0).then_some(au.segundos);
+                a.mimetype = Some(if au.mimetype.is_empty() { "audio/ogg; codecs=opus".into() } else { au.mimetype.clone() });
+                x.audio = Some(wa::message::sticker_message::Audio::AudioMessage(Box::new(a)));
+            }
+            w.sticker_message = MessageField::some(x);
+        }
+        TipoMedia::Audio | TipoMedia::NotaVoz => {
+            let mut x = wa::message::AudioMessage::default();
+            comunes!(x);
+            x.seconds = (me.segundos > 0).then_some(me.segundos);
+            x.ptt = Some(me.tipo == TipoMedia::NotaVoz);
+            w.audio_message = MessageField::some(x);
+        }
+        TipoMedia::Video => {
+            let mut x = wa::message::VideoMessage::default();
+            comunes!(x);
+            x.width = (me.ancho > 0).then_some(me.ancho);
+            x.height = (me.alto > 0).then_some(me.alto);
+            x.seconds = (me.segundos > 0).then_some(me.segundos);
+            x.caption = pie;
+            x.jpeg_thumbnail = miniatura;
+            w.video_message = MessageField::some(x);
+        }
+        TipoMedia::Documento => {
+            let mut x = wa::message::DocumentMessage::default();
+            comunes!(x);
+            x.file_name = Some(me.nombre.clone());
+            x.title = Some(me.nombre.clone());
+            x.caption = pie;
+            x.jpeg_thumbnail = miniatura;
+            w.document_message = MessageField::some(x);
+        }
+    }
+    Ok(w)
+}
+
+/// Reenvía un mensaje guardado a varios chats (marcado como "Reenviado").
+async fn reenviar(client: Arc<Client>, estado: Compartido, chat: String, id: String, destinos: Vec<String>) -> Result<(), String> {
+    let original = estado.lock().unwrap().mensaje(&chat, &id).cloned();
+    let Some(original) = original else { return Err("no se encontró el mensaje".into()) };
+    if original.eliminado {
+        return Err("el mensaje fue eliminado".into());
+    }
+    let msg = mensaje_para_reenviar(&original)?;
+    let mut fallidos = 0;
+    for destino in destinos {
+        let Ok(j) = destino.parse::<Jid>() else {
+            fallidos += 1;
+            continue;
+        };
+        match client.forward_message(j, &msg).await {
+            Ok(r) => {
+                let nuevo = r.message_id.to_string();
+                // Copiamos la caché para no volver a descargar el archivo ni su miniatura.
+                if let Some(m) = &original.media {
+                    let _ = std::fs::copy(media::ruta_cache(&id, m), media::ruta_cache(&nuevo, m));
+                    let _ = std::fs::copy(estado::ruta_miniatura(&id), estado::ruta_miniatura(&nuevo));
+                }
+                let m = mensaje_propio(nuevo, original.texto.clone(), original.media.clone(), None, true);
+                estado.lock().unwrap().agregar(&destino, m, false);
+                estado::redibujar();
+            }
+            Err(err) => {
+                log::warn!("Reenviar a {destino}: {err}");
+                fallidos += 1;
+            }
+        }
+    }
+    if fallidos > 0 {
+        return Err(format!("falló en {fallidos} chat(s)"));
+    }
+    Ok(())
+}
+
+/// Publica un estado de texto para mis contactos.
+/// Destinatarios de mis estados: mis contactos guardados (como "Mis contactos" del original).
+fn audiencia_estados(estado: &Compartido) -> Result<(Vec<Jid>, String), String> {
+    let e = estado.lock().unwrap();
+    let yo = e.datos.yo.clone();
+    if e.datos.contactos.is_empty() {
+        return Err("aún no se ha sincronizado tu agenda; espera un momento".into());
+    }
+    let mut v: Vec<String> = e.datos.contactos.iter().filter(|j| **j != yo).cloned().collect();
+    v.sort();
+    let jids: Vec<Jid> = v.iter().filter_map(|j| j.parse().ok()).collect();
+    if jids.is_empty() {
+        return Err("no hay contactos con quienes compartirlo".into());
+    }
+    Ok((jids, yo))
+}
+
+/// Publica un estado con foto o video.
+async fn publicar_estado_media(client: Arc<Client>, estado: Compartido, ruta: PathBuf, texto: String) -> Result<(), String> {
+    use whatsapp_rust::download::MediaType;
+    use whatsapp_rust::upload::UploadOptions;
+    let (jids, yo) = audiencia_estados(&estado)?;
+    let ext = ruta.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let es_video = matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "3gp" | "webm" | "mkv");
+    let bytes = std::fs::read(&ruta).map_err(|e| format!("no se pudo leer el archivo: {e}"))?;
+    let pie = (!texto.trim().is_empty()).then_some(texto.trim());
+    // Miniatura JPEG pequeña (de la imagen, o del primer cuadro del video con GStreamer).
+    let ruta2 = ruta.clone();
+    let (miniatura, segundos) = tokio::task::spawn_blocking(move || media::miniatura_y_duracion(&ruta2, es_video))
+        .await
+        .map_err(|e| e.to_string())?;
+    let tipo = if es_video { MediaType::Video } else { MediaType::Image };
+    let subida = client.upload(bytes, tipo, UploadOptions::default()).await.map_err(|e| format!("no se pudo subir: {e}"))?;
+    let opciones = whatsapp_rust::StatusSendOptions::default();
+    let r = if es_video {
+        client.status().send_video(subida, miniatura, segundos, pie, &jids, opciones).await
+    } else {
+        client.status().send_image(subida, miniatura, pie, &jids, opciones).await
+    }
+    .map_err(texto_error)?;
+    let m = Mensaje {
+        id: r.message_id.to_string(),
+        de_mi: true,
+        autor_jid: yo,
+        texto: pie.map(str::to_string).unwrap_or_else(|| if es_video { "🎥 Video".into() } else { "📷 Foto".into() }),
+        ts: ahora(),
+        envio: 1,
+        ..Default::default()
+    };
+    estado.lock().unwrap().agregar("status@broadcast", m, false);
+    estado::redibujar();
+    Ok(())
+}
+
+async fn publicar_estado(client: Arc<Client>, estado: Compartido, texto: String, color_argb: u32) -> Result<(), String> {
+    let (jids, yo) = audiencia_estados(&estado)?;
+    let r = client
+        .status()
+        .send_text(
+            &texto,
+            color_argb,
+            wa::message::extended_text_message::FontType::SYSTEM,
+            &jids,
+            whatsapp_rust::StatusSendOptions::default(),
+        )
+        .await
+        .map_err(texto_error)?;
+    let m = Mensaje {
+        id: r.message_id.to_string(),
+        de_mi: true,
+        autor_jid: yo,
+        texto,
+        ts: ahora(),
+        envio: 1,
+        ..Default::default()
+    };
+    estado.lock().unwrap().agregar("status@broadcast", m, false);
+    estado::redibujar();
+    Ok(())
+}
+
+/// Al conectar: re-sincroniza archivados/fijados/silenciados/restringidos y carga los canales.
+async fn sincronizar(client: Arc<Client>, estado: Compartido) {
+    use whatsapp_rust::{AppStateResyncMode, WAPatchName};
+    let colecciones = [
+        WAPatchName::Regular,
+        WAPatchName::RegularLow,
+        WAPatchName::RegularHigh,
+        WAPatchName::CriticalBlock,
+        WAPatchName::CriticalUnblockLow,
+    ];
+    if let Err(e) = client.resync_app_state(colecciones, AppStateResyncMode::Snapshot).await {
+        log::warn!("No se pudo re-sincronizar el estado: {e}");
+    }
+    resolver_lids(&client, &estado).await;
+    match client.newsletter().list_subscribed().await {
+        Ok(lista) => {
+            {
+                let mut e = estado.lock().unwrap();
+                for meta in &lista {
+                    guardar_canal(&mut e, meta);
+                }
+            }
+            estado::redibujar();
+            // Últimos mensajes de cada canal (vista previa y orden como WhatsApp).
+            for meta in &lista {
+                cargar_canal(client.clone(), estado.clone(), meta.jid.to_non_ad_string()).await;
+            }
+        }
+        Err(err) => log::warn!("No se pudieron cargar los canales: {err}"),
+    }
+    cargar_directorio(client, estado).await;
+}
+
+fn guardar_canal(e: &mut estado::Estado, meta: &whatsapp_rust::NewsletterMetadata) {
+    use whatsapp_rust::NewsletterVerification;
+    let jid = meta.jid.to_non_ad_string();
+    let c = e.chat_mut(&jid);
+    if !meta.name.is_empty() {
+        c.nombre = Some(meta.name.clone());
+    }
+    c.verificado = matches!(meta.verification, NewsletterVerification::Verified);
+    c.seguidores = meta.subscriber_count;
+    c.descripcion = meta.description.clone().unwrap_or_default();
+    if let Some(p) = meta.picture_url.clone().or_else(|| meta.preview_url.clone()) {
+        c.foto = p;
+    }
+    if let Some(m) = meta.muted {
+        c.silenciado = m;
+    }
+    if c.ultimo_ts == 0 {
+        c.ultimo_ts = meta.creation_time.unwrap_or(0) as i64;
+    }
+    // Ya conocemos la foto: que la interfaz vuelva a pedirla.
+    e.avatares.remove(&jid);
+}
+
+/// Directorio de canales recomendados (consultas MEX de WhatsApp Web).
+async fn cargar_directorio(client: Arc<Client>, estado: Compartido) {
+    use whatsapp_rust::wacore::iq::mex_operations::{fetch_newsletter_directory_categories_preview as cat, fetch_newsletter_directory_list as dir};
+    // País según el número (57… → CO). Si no, sin filtro.
+    let pais = {
+        let yo = estado.lock().unwrap().datos.yo.clone();
+        if yo.starts_with("57") { Some("CO".to_string()) } else { None }
+    };
+    let mut datos: Option<serde_json::Value> = None;
+    for vista in [Some("RECOMMENDED"), Some("TRENDING"), Some("POPULAR"), Some("NEW"), Some("FEATURED"), None] {
+        for con_pais in [true, false] {
+            if con_pais && pais.is_none() {
+                continue;
+            }
+            let mut vars = dir::Variables::default();
+            vars.fetch_status_metadata = Some(false);
+            let mut input = dir::Input::default();
+            input.limit = Some(30);
+            input.view = vista.map(str::to_string);
+            if con_pais {
+                let mut f = dir::Filters::default();
+                f.country_codes = pais.clone();
+                input.filters = Some(f);
+            }
+            vars.input = Some(input);
+            match client.mex().execute(whatsapp_rust::mex_operation!(dir).request(vars)).await {
+                Ok(r) if r.data.is_some() => {
+                    log::info!("Directorio de canales: vista={vista:?} país={con_pais}");
+                    datos = r.data;
+                    break;
+                }
+                Ok(_) => {}
+                Err(err) => log::debug!("Directorio vista={vista:?} país={con_pais}: {err}"),
+            }
+        }
+        if datos.is_some() {
+            break;
+        }
+    }
+    if datos.is_none() {
+        // Plan B: vista previa por categorías.
+        let mut vars = cat::Variables::default();
+        vars.fetch_status_metadata = Some(false);
+        let mut input = cat::Input::default();
+        input.country_code = pais.clone();
+        input.per_category_limit = Some("10".into());
+        vars.input = Some(input);
+        match client.mex().execute(whatsapp_rust::mex_operation!(cat).request(vars)).await {
+            Ok(r) => datos = r.data,
+            Err(err) => log::warn!("Directorio de canales (categorías): {err}"),
+        }
+    }
+    let Some(datos) = datos else { return };
+    // Recorremos la respuesta buscando canales (objetos con id "...@newsletter" y thread_metadata).
+    fn recoger(v: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
+        match v {
+            serde_json::Value::Object(o) => {
+                if o.get("id").and_then(|i| i.as_str()).is_some_and(|i| i.ends_with("@newsletter")) && o.contains_key("thread_metadata") {
+                    out.push(v.clone());
+                } else {
+                    o.values().for_each(|x| recoger(x, out));
+                }
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|x| recoger(x, out)),
+            _ => {}
+        }
+    }
+    let mut lista = Vec::new();
+    recoger(&datos, &mut lista);
+    let mut e = estado.lock().unwrap();
+    let seguidos: HashSet<String> = e.canales().iter().map(|c| c.id.clone()).collect();
+    let mut vistos = HashSet::new();
+    e.directorio = lista
+        .iter()
+        .filter_map(|r| {
+            let jid = r["id"].as_str()?.to_string();
+            if seguidos.contains(&jid) || !vistos.insert(jid.clone()) {
+                return None;
+            }
+            let t = &r["thread_metadata"];
+            Some(estado::CanalDirectorio {
+                jid,
+                nombre: t["name"]["text"].as_str().unwrap_or("Canal").to_string(),
+                seguidores: t["subscribers_count"]
+                    .as_str()
+                    .and_then(|x| x.parse().ok())
+                    .or_else(|| t["subscribers_count"].as_u64())
+                    .unwrap_or(0),
+                verificado: t["verification"].as_str() == Some("VERIFIED"),
+                foto: t["picture"]["direct_path"]
+                    .as_str()
+                    .or_else(|| t["preview"]["direct_path"].as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            })
+        })
+        .collect();
+    log::info!("Directorio: {} canales", e.directorio.len());
+    drop(e);
+    estado::redibujar();
+}
+
+/// Mensajes de un canal.
+async fn cargar_canal(client: Arc<Client>, estado: Compartido, jid: String) {
+    let Ok(j) = jid.parse::<Jid>() else { return };
+    let mensajes = match client.newsletter().get_messages(j, 50, None).await {
+        Ok(m) => m,
+        Err(err) => {
+            // Sin conexión todavía no es un error para el usuario: se reintenta al abrir el canal.
+            if err.to_string().contains("not connected") {
+                log::info!("Canal {jid}: sin conexión todavía");
+                return;
+            }
+            estado.lock().unwrap().aviso = Some(format!("No se pudieron cargar los mensajes del canal: {err}"));
+            estado::redibujar();
+            return;
+        }
+    };
+    let mut e = estado.lock().unwrap();
+    for nm in mensajes {
+        let Some(msg) = nm.message.as_ref() else { continue };
+        let id = format!("{jid}-{}", nm.server_id);
+        let Some((texto, media)) = media::extraer(&id, msg) else { continue };
+        let m = Mensaje {
+            id,
+            de_mi: nm.is_sender,
+            autor: String::new(),
+            autor_jid: String::new(),
+            texto,
+            ts: nm.timestamp as i64,
+            fallido: false,
+            media,
+            envio: 0,
+            cita: None,
+            ..Default::default()
+        };
+        e.agregar(&jid, m, false);
+    }
+    drop(e);
+    estado::redibujar();
+}
+
+/// Pide al teléfono mensajes de un chat (para recuperar fotos/audios de mensajes viejos
+/// o para cargar mensajes más antiguos). La respuesta llega como un HistorySync normal.
+async fn pedir_historial(client: Arc<Client>, estado: Compartido, chat: String, anteriores: bool) {
+    let ancla = {
+        let e = estado.lock().unwrap();
+        e.datos.chats.get(&chat).and_then(|c| {
+            // Pruebas: WHATSAPP_ANCLA=<id> pide los 50 mensajes anteriores a ese.
+            let ancla = std::env::var("WHATSAPP_ANCLA").ok().and_then(|a| c.mensajes.iter().find(|m| m.id == a));
+            let m = ancla.or(if anteriores { c.mensajes.first() } else { c.mensajes.last() });
+            m.map(|m| (m.id.clone(), m.de_mi, m.ts))
+        })
+    };
+    let Some((id, de_mi, ts)) = ancla else { return };
+    let Ok(jid) = chat.parse::<Jid>() else { return };
+    // Sin `anteriores` pedimos los 50 anteriores al último: así llegan completos los recientes.
+    if let Err(err) = client.fetch_message_history(&jid, &id, de_mi, ts * 1000, 50).await {
+        log::warn!("Historial bajo demanda de {chat}: {err}");
+        estado.lock().unwrap().aviso = Some("El teléfono debe estar conectado para cargar el historial".into());
+        estado::redibujar();
+    }
+}
+
+/// Chats y autores que solo conocemos por su LID (identificador privado) salen como
+/// números largos. Primero miramos la tabla LID↔teléfono que guarda la librería y, si
+/// no está, preguntamos al servidor (usync); así aparece el nombre guardado o el número.
+async fn resolver_lids(client: &Arc<Client>, estado: &Compartido) {
+    let pendientes: Vec<String> = {
+        let e = estado.lock().unwrap();
+        let mut v: Vec<String> = e
+            .datos
+            .chats
+            .keys()
+            .chain(e.datos.nombres.keys())
+            .chain(e.datos.chats.values().flat_map(|c| c.mensajes.iter().map(|m| &m.autor_jid)))
+            .filter(|j| j.ends_with("@lid") && !e.datos.lid_a_pn.contains_key(*j))
+            .cloned()
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    if pendientes.is_empty() {
+        return;
+    }
+    let mut sin_resolver = Vec::new();
+    for lid in &pendientes {
+        let Ok(j) = lid.parse::<Jid>() else { continue };
+        match client.get_lid_pn_entry(&j).await {
+            Ok(Some(entrada)) => {
+                let pn = format!("{}@s.whatsapp.net", entrada.phone_number);
+                estado.lock().unwrap().registrar_lid(lid, &pn);
+            }
+            _ => sin_resolver.push(j),
+        }
+    }
+    for lote in sin_resolver.chunks(50) {
+        match client.contacts().get_user_info(lote).await {
+            Ok(info) => {
+                let mut e = estado.lock().unwrap();
+                for (jid, u) in info {
+                    let lid = jid.to_non_ad_string();
+                    if let Some(pn) = &u.pn_jid {
+                        e.registrar_lid(&lid, &pn.to_non_ad_string());
+                    }
+                    if let Some(v) = u.verified_name.as_ref().and_then(|v| v.name.clone()) {
+                        e.poner_nombre(&lid, &v, false);
+                    } else if let Some(n) = u.username.as_deref() {
+                        e.poner_nombre(&lid, &format!("@{n}"), false);
+                    }
+                }
+                e.sucio = true;
+            }
+            Err(err) => log::warn!("No se pudieron resolver {} LID: {err}", lote.len()),
+        }
+    }
+    log::info!("LID pendientes: {} (consultados al servidor: {})", pendientes.len(), sin_resolver.len());
+
+    // Lo contrario: contactos guardados (por número) de los que no conocemos su LID.
+    // Preguntar por el número devuelve el LID, y así los chats @lid toman el nombre guardado.
+    let quedan = {
+        let e = estado.lock().unwrap();
+        e.datos.chats.keys().any(|j| j.ends_with("@lid") && !e.datos.lid_a_pn.contains_key(j))
+    };
+    if quedan {
+        let numeros: Vec<Jid> = {
+            let e = estado.lock().unwrap();
+            let conocidos: std::collections::HashSet<&String> = e.datos.lid_a_pn.values().collect();
+            e.datos
+                .nombres
+                .keys()
+                .filter(|j| j.ends_with("@s.whatsapp.net") && !conocidos.contains(j))
+                .take(1500)
+                .filter_map(|j| j.parse::<Jid>().ok())
+                .collect()
+        };
+        let mut nuevos = 0usize;
+        for lote in numeros.chunks(100) {
+            match client.contacts().get_user_info(lote).await {
+                Ok(info) => {
+                    let mut e = estado.lock().unwrap();
+                    for (jid, u) in info {
+                        if let Some(lid) = &u.lid {
+                            e.registrar_lid(&lid.to_non_ad_string(), &jid.to_non_ad_string());
+                            nuevos += 1;
+                        }
+                    }
+                    e.sucio = true;
+                }
+                Err(err) => {
+                    log::warn!("No se pudieron consultar contactos: {err}");
+                    break;
+                }
+            }
+        }
+        log::info!("Contactos consultados: {} (LID nuevos: {nuevos})", numeros.len());
+    }
+    estado::redibujar();
+}

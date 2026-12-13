@@ -1,0 +1,4 @@
+# Permite compilar el audio (ALSA) sin tener instalado libasound2-dev:
+# `sistema/` trae alsa.pc y un enlace a la libasound.so.2 del sistema.
+[env]
+PKG_CONFIG_PATH = { value = "sistema/pkgconfig", relative = true }
