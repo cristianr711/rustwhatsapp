@@ -197,14 +197,22 @@ fn ventana_video(app: &mut App, ctx: &egui::Context, llamada: &crate::estado::Es
                     let (r, _) = ui.allocate_exact_size(tam, Sense::hover());
                     let zona = r.shrink2(vec2(0.0, 0.0));
                     // Video del otro (o su foto si no manda video).
-                    match crate::videollamada::cuadro_remoto().filter(|_| llamada.video_remoto) {
+                    // Si deja de llegar video (apagó la cámara o salió de la app), se muestra su foto.
+                    let remoto = crate::videollamada::cuadro_remoto()
+                        .filter(|c| llamada.video_remoto && c.llegada.elapsed() < std::time::Duration::from_millis(1500));
+                    match remoto {
                         Some(c) => {
                             let tex = textura(ctx, "remoto", &c);
                             pintar_video(ui, zona, &tex, c.w, c.h, crate::videollamada::orientacion(), 0);
                         }
                         None => {
                             app.dibujar_avatar(ui, pos2(r.center().x, r.center().y - 30.0), 64.0, &llamada.jid);
-                            let t = if llamada.video_remoto { "Conectando video…" } else { "Cámara apagada" };
+                            let reciente = crate::videollamada::cuadro_remoto().is_some_and(|c| c.llegada.elapsed() < std::time::Duration::from_secs(4));
+                            let t = if llamada.video_remoto && !reciente && crate::videollamada::cuadro_remoto().is_none() {
+                                "Conectando video…"
+                            } else {
+                                "Cámara apagada"
+                            };
                             ui.painter().text(pos2(r.center().x, r.center().y + 56.0), Align2::CENTER_CENTER, t, fuente(14.0), GRIS());
                         }
                     }

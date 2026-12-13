@@ -13,7 +13,8 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::time::Instant;
 use std::sync::Mutex;
 
 use whatsapp_rust::voip::VideoFrame;
@@ -32,10 +33,32 @@ pub struct Cuadro {
     pub h: usize,
     /// Sube con cada cuadro nuevo (para no volver a subir la textura si no cambió).
     pub n: u64,
+    /// Cuándo llegó (si deja de llegar video, se muestra la foto del contacto).
+    pub llegada: Instant,
 }
 
 static REMOTO: Mutex<Option<Cuadro>> = Mutex::new(None);
 static PROPIO: Mutex<Option<Cuadro>> = Mutex::new(None);
+/// Hace falta un cuadro clave del otro (el decodificador no puede empezar sin él): `llamadas.rs`
+/// lo pide al teléfono con `request_peer_keyframe`.
+static PEDIR_CLAVE: AtomicBool = AtomicBool::new(false);
+
+/// ¿Hay que pedir un cuadro clave? (y borra la marca).
+pub fn tomar_pedido_clave() -> bool {
+    PEDIR_CLAVE.swap(false, Ordering::Relaxed)
+}
+
+/// Pide un cuadro clave (p. ej. cuando el otro vuelve a encender la cámara).
+pub fn pedir_clave() {
+    PEDIR_CLAVE.store(true, Ordering::Relaxed);
+}
+
+/// El video del otro se dejó de ver (apagó la cámara): se borra el último cuadro.
+pub fn olvidar_remoto() {
+    *REMOTO.lock().unwrap() = None;
+    estado::redibujar();
+}
+
 /// Rotación del video del otro (cuartos de vuelta, 0..3), según los metadatos RTP.
 static ORIENTACION: AtomicU8 = AtomicU8::new(0);
 
@@ -138,7 +161,7 @@ pub fn abrir_camara() -> Result<async_channel::Receiver<Vec<u8>>, String> {
                 break;
             }
             n += 1;
-            *PROPIO.lock().unwrap() = Some(Cuadro { rgba: std::sync::Arc::new(buf), w: PROPIO_W, h: PROPIO_H, n });
+            *PROPIO.lock().unwrap() = Some(Cuadro { rgba: std::sync::Arc::new(buf), w: PROPIO_W, h: PROPIO_H, n, llegada: Instant::now() });
             estado::redibujar();
         }
     });
@@ -262,10 +285,15 @@ fn alimentar_decodificador(rx: async_channel::Receiver<VideoFrame>) {
                 tam = Some(t);
             }
         }
-        let Some(e) = entrada.as_mut() else { continue };
+        let Some(e) = entrada.as_mut() else {
+            // Llega video pero aún no hubo un cuadro clave con SPS: se le pide al teléfono.
+            pedir_clave();
+            continue;
+        };
         if e.write_all(&cuadro.data).is_err() {
             entrada = None;
             tam = None;
+            pedir_clave();
         }
     }
     matar(&DECODIFICADOR);
@@ -300,7 +328,7 @@ fn arrancar_decodificador(w: usize, h: usize) -> Option<std::process::ChildStdin
                 break;
             }
             n += 1;
-            *REMOTO.lock().unwrap() = Some(Cuadro { rgba: std::sync::Arc::new(buf), w: ow, h: oh, n });
+            *REMOTO.lock().unwrap() = Some(Cuadro { rgba: std::sync::Arc::new(buf), w: ow, h: oh, n, llegada: Instant::now() });
             estado::redibujar();
         }
     });

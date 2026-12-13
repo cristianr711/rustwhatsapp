@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use whatsapp_rust::Client;
-use whatsapp_rust::voip::{CallEvent, CallHandle, VideoState, VideoUpgradeToken};
+use whatsapp_rust::voip::{CallEvent, CallHandle, KeyframeUrgency, VideoState, VideoUpgradeToken};
 use whatsapp_rust::wacore::types::call::{CallAction, IncomingCall};
 
 use crate::estado::{self, Compartido, EstadoLlamada};
@@ -147,6 +147,7 @@ fn vigilar(handle: CallHandle, estado: Compartido) {
                             VideoState::Enabled | VideoState::UpgradeAccept => {
                                 l.video_remoto = true;
                                 l.peticion_video = false;
+                                crate::videollamada::pedir_clave();
                             }
                             VideoState::Stopped
                             | VideoState::Disabled
@@ -156,6 +157,7 @@ fn vigilar(handle: CallHandle, estado: Compartido) {
                                 l.video_remoto = false;
                                 l.peticion_video = false;
                                 *PETICION_VIDEO.lock().unwrap() = None;
+                                crate::videollamada::olvidar_remoto();
                             }
                             VideoState::UpgradeReject | VideoState::UpgradeRejectByTimeout => {
                                 e.aviso = Some("No aceptó la videollamada".into());
@@ -193,6 +195,10 @@ fn vigilar(handle: CallHandle, estado: Compartido) {
         let vigia = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(400)).await;
+                // El decodificador necesita un cuadro clave para mostrar el video del otro.
+                if crate::videollamada::tomar_pedido_clave() {
+                    h2.request_peer_keyframe(KeyframeUrgency::Immediate);
+                }
                 let fase = format!("{:?}", h2.phase());
                 let (texto, conectada) = if h2.media_connected() || fase.contains("Active") {
                     ("", true)
@@ -393,8 +399,13 @@ pub async fn camara(estado: Compartido, encender: bool) -> Result<(), String> {
         let cam = crate::videollamada::abrir_camara()?;
         let pantalla = crate::videollamada::pantalla();
         let peticion = PETICION_VIDEO.lock().unwrap().take();
+        // Si la llamada ya es de video (yo la apagué, o el otro tiene la suya encendida) se reanuda;
+        // si es de voz, se pide pasar a video.
+        let (yo, otro) = h.video_states().unwrap_or((VideoState::Disabled, VideoState::Disabled));
+        log::info!("llamada: encender cámara (yo={yo:?}, otro={otro:?}, petición={})", peticion.is_some());
         let res = match peticion {
             Some(t) => h.accept_video(t, cam, pantalla).await,
+            None if yo == VideoState::Stopped || otro == VideoState::Enabled => h.resume_video(cam, pantalla).await,
             None => h.start_video(cam, pantalla).await,
         };
         if let Err(e) = res {
