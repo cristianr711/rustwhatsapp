@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="360" viewBox="0 0 1200 360">
+  <defs>
+    <linearGradient id="fondo" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b141a"/>
+      <stop offset="0.55" stop-color="#111b21"/>
+      <stop offset="1" stop-color="#1b2a22"/>
+    </linearGradient>
+    <linearGradient id="verde" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#25d366"/>
+      <stop offset="1" stop-color="#00a884"/>
+    </linearGradient>
+    <linearGradient id="oxido" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#f74c00"/>
+      <stop offset="1" stop-color="#ffb000"/>
+    </linearGradient>
+    <filter id="brillo" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="22"/>
+    </filter>
+  </defs>
+  <rect width="1200" height="360" rx="28" fill="url(#fondo)"/>
+  <!-- Puntos decorativos tipo garabatos de WhatsApp -->
+  <g fill="none" stroke="#ffffff" stroke-opacity="0.05" stroke-width="2">
+    <circle cx="80" cy="60" r="14"/><rect x="160" y="270" width="24" height="18" rx="4"/>
+    <path d="M300 40 l12 -18 l12 18"/><circle cx="1100" cy="300" r="16"/>
+    <rect x="1020" y="50" width="26" height="20" rx="5"/><path d="M960 320 l12 -18 l12 18"/>
+    <circle cx="640" cy="320" r="10"/><circle cx="560" cy="40" r="8"/>
+  </g>
+  <!-- Resplandor del logo -->
+  <circle cx="200" cy="180" r="95" fill="#25d366" opacity="0.35" filter="url(#brillo)"/>
+  <!-- Logo: burbuja con engranaje de Rust -->
+  <g transform="translate(200 180)">
+    <path d="M-78 0 a78 78 0 1 1 22 54 l-30 10 l10 -28 a78 78 0 0 1 -2 -36 z" fill="url(#verde)"/>
+    <g fill="none" stroke="#0b141a" stroke-width="9" stroke-linecap="round">
+      <circle r="30"/>
+    </g>
+    <g fill="#0b141a">
+      <rect x="-6" y="-46" width="12" height="14" rx="3"/>
+      <rect x="-6" y="32" width="12" height="14" rx="3"/>
+      <rect x="-46" y="-6" width="14" height="12" rx="3"/>
+      <rect x="32" y="-6" width="14" height="12" rx="3"/>
+      <rect x="-6" y="-46" width="12" height="14" rx="3" transform="rotate(45)"/>
+      <rect x="-6" y="32" width="12" height="14" rx="3" transform="rotate(45)"/>
+      <rect x="-46" y="-6" width="14" height="12" rx="3" transform="rotate(45)"/>
+      <rect x="32" y="-6" width="14" height="12" rx="3" transform="rotate(45)"/>
+      <text x="0" y="12" font-family="DejaVu Sans, Arial, sans-serif" font-size="34" font-weight="700" text-anchor="middle">R</text>
+    </g>
+  </g>
+  <!-- Textos -->
+  <text x="330" y="160" font-family="Segoe UI, Noto Sans, Arial, sans-serif" font-size="74" font-weight="700" fill="#e9edef">WhatsApp <tspan fill="url(#oxido)">Rust</tspan></text>
+  <text x="334" y="208" font-family="Segoe UI, Noto Sans, Arial, sans-serif" font-size="26" fill="#aebac1">Cliente de WhatsApp 100% nativo · sin navegador ni Electron</text>
+  <g font-family="Segoe UI, Noto Sans, Arial, sans-serif" font-size="18" font-weight="600">
+    <rect x="334" y="236" width="98" height="34" rx="17" fill="#25d366" fill-opacity="0.15" stroke="#25d366" stroke-opacity="0.5"/>
+    <text x="383" y="259" text-anchor="middle" fill="#25d366">Linux</text>
+    <rect x="444" y="236" width="118" height="34" rx="17" fill="#25d366" fill-opacity="0.15" stroke="#25d366" stroke-opacity="0.5"/>
+    <text x="503" y="259" text-anchor="middle" fill="#25d366">Windows</text>
+    <rect x="574" y="236" width="98" height="34" rx="17" fill="#25d366" fill-opacity="0.15" stroke="#25d366" stroke-opacity="0.5"/>
+    <text x="623" y="259" text-anchor="middle" fill="#25d366">macOS</text>
+  </g>
+  <text x="1160" y="330" font-family="Segoe UI, Noto Sans, Arial, sans-serif" font-size="15" fill="#8696a0" text-anchor="end">By Cris</text>
+</svg>

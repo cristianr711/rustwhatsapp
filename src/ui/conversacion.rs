@@ -843,9 +843,10 @@ fn pantalla_vacia(ui: &mut Ui) {
     p.rect_filled(b2, CornerRadius { nw: 8, ne: 0, sw: 8, se: 8 }, BURBUJA_MIA());
     p.rect_filled(b3, CornerRadius { nw: 0, ne: 8, sw: 8, se: 8 }, BURBUJA_OTRO());
 
-    p.text(pos2(c.x, pantalla.bottom() + 64.0), Align2::CENTER_CENTER, "WhatsApp para Linux", fuente(32.0), TEXTO());
+    p.text(pos2(c.x, pantalla.bottom() + 64.0), Align2::CENTER_CENTER, "WhatsApp Rust", fuente(32.0), TEXTO());
+    p.text(pos2(c.x, pantalla.bottom() + 92.0), Align2::CENTER_CENTER, "By Cris", fuente(11.0), GRIS());
     p.text(
-        pos2(c.x, pantalla.bottom() + 104.0),
+        pos2(c.x, pantalla.bottom() + 120.0),
         Align2::CENTER_CENTER,
         "Envía y recibe mensajes sin mantener tu teléfono conectado.",
         fuente(14.0),

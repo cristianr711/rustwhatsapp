@@ -29,7 +29,7 @@ use crate::conexion::Comando;
 type Icono = fn(&Painter, Pos2, f32, Color32);
 
 /// Versión que se muestra en "Ayuda y comentarios".
-const VERSION: &str = "WhatsApp para Linux (Rust) 0.2";
+const VERSION: &str = "WhatsApp Rust 0.2 · By Cris";
 const MAS_INFO_URL: &str = "https://faq.whatsapp.com/";
 
 /// Colores de las ilustraciones (iguales a secciones.rs).
@@ -3390,7 +3390,7 @@ fn tarjeta_por_defecto(app: &mut App, ui: &mut Ui) {
     let tarjeta = Rect::from_min_size(pos2(cx - 176.0, top), vec2(352.0, tarjeta_h));
     p.rect_filled(tarjeta, 24.0, FONDO_RIEL());
     ilustracion_portatil(&p, pos2(cx, tarjeta.top() + 90.0));
-    let y = texto_centrado(&p, cx, tarjeta.top() + 178.0, "WhatsApp para Linux en Rust", fuente(21.0), TEXTO(), 300.0);
+    let y = texto_centrado(&p, cx, tarjeta.top() + 178.0, "WhatsApp Rust · By Cris", fuente(21.0), TEXTO(), 300.0);
     texto_centrado(
         &p,
         cx,
