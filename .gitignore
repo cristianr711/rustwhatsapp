@@ -11,3 +11,7 @@ INVENTARIO_WHATSAPP_WEB.md
 chats.json
 tema.json
 __pycache__/
+
+# Librería parcheada (la genera parches/preparar.sh)
+parches/whatsapp-rust/
+parches/tmp-crate/

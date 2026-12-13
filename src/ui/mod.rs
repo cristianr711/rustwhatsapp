@@ -13,6 +13,7 @@
 // egui 0.38 renombró `Ui::id`, `Id::new`… los nombres viejos siguen funcionando.
 #![allow(deprecated)]
 
+pub mod adjuntar;
 pub mod ajustes;
 pub mod archivos;
 pub mod chats;
@@ -912,6 +913,7 @@ impl eframe::App for App {
         llamada::ventana(self, &ctx);
         dialogo_estado_media(self, &ctx);
         archivos::selector(self, &ctx);
+        adjuntar::dibujar(self, &ctx);
         self.dibujar_aviso(&ctx);
     }
 }

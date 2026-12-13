@@ -13,6 +13,7 @@ mod ipc;
 mod llamadas;
 mod sistema;
 mod videollamada;
+mod adjuntos;
 
 fn icono() -> egui::IconData {
     // Icono de la app (assets/whatsapp.png, el mismo del banner), incluido en el ejecutable.
@@ -41,6 +42,7 @@ fn main() -> eframe::Result {
 
     estado::limpiar_cuentas();
     let estado = estado::Estado::cargar();
+    estado::registrar_global(&estado);
     let tx = conexion::iniciar(estado.clone());
     // Control local para el servidor MCP (mcp/whatsapp_mcp.py).
     ipc::iniciar(estado.clone(), tx.clone());

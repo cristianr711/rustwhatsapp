@@ -46,6 +46,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libxkbcommon-dev libgl1-mesa-dev libwayland-dev pkg-config
 
+      - name: Preparar whatsapp-rust parcheada
+        shell: bash
+        run: bash parches/preparar.sh
+
       - name: Compilar
         shell: bash
         run: |

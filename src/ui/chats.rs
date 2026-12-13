@@ -273,7 +273,14 @@ fn lista_principal(app: &mut App, ui: &mut Ui) {
     let (filas, contactos, cuentas, archivados, archivados_no_leidos, hay_restringidos, codigo, abierto) = {
         let e = app.estado.lock().unwrap();
         let hay_restringidos = !e.restringidos().is_empty();
-        let codigo = e.datos.codigo_restringidos.clone();
+        // Código secreto: el del teléfono (si llegó) o el local de antes.
+        let codigo = match &e.datos.codigo_telefono {
+            Some(ct) => (ct.coincide(&busq_texto), true),
+            None => {
+                let local = e.datos.codigo_restringidos.clone();
+                (!local.is_empty() && busq_texto == local, !local.is_empty())
+            }
+        };
         let todos = if app.ver_restringidos { e.restringidos() } else { e.chats_ordenados() };
         // Contadores de los chips: chats no archivados con mensajes sin leer.
         let mut cuentas = (0usize, 0usize, 0usize);
@@ -355,9 +362,9 @@ fn lista_principal(app: &mut App, ui: &mut Ui) {
         && !app.ver_archivados
         && !modo_sel
         && !busq_texto.is_empty()
-        && ((!codigo.is_empty() && busq_texto == codigo) || (codigo.is_empty() && hay_restringidos));
-    let filas: Vec<Fila> = if mostrar_restringidos && busq_texto == codigo { Vec::new() } else { filas };
-    let contactos = if mostrar_restringidos && busq_texto == codigo { Vec::new() } else { contactos };
+        && (codigo.0 || (!codigo.1 && hay_restringidos));
+    let filas: Vec<Fila> = if mostrar_restringidos && codigo.0 { Vec::new() } else { filas };
+    let contactos = if mostrar_restringidos && codigo.0 { Vec::new() } else { contactos };
 
     let mut y = r.top() + 66.0;
 
@@ -620,7 +627,7 @@ fn lista_principal(app: &mut App, ui: &mut Ui) {
         app.busqueda.clear();
     }
     if entrar_restringidos {
-        if codigo.is_empty() {
+        if !codigo.1 {
             guardar(&ctx, "popup-codigo", 1u8);
         } else {
             app.ver_restringidos = true;
@@ -1081,6 +1088,35 @@ fn popup_codigo(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     let modo = leer::<u8>(&ctx, "popup-codigo").unwrap_or(0);
     if modo == 0 {
+        return;
+    }
+    // Si ya llegó el código del teléfono, no hay nada que configurar aquí.
+    if app.estado.lock().unwrap().datos.codigo_telefono.is_some() {
+        let r = ui.max_rect();
+        let mut cerrar = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Area::new(Id::new("area-codigo")).order(egui::Order::Foreground).fixed_pos(pos2(r.left() + 20.0, r.top() + 60.0)).show(&ctx, |ui| {
+            egui::Frame::new().fill(FONDO_RIEL()).corner_radius(12).inner_margin(egui::Margin::same(18)).show(ui, |ui| {
+                ui.set_width(r.width() - 76.0);
+                ui.label(egui::RichText::new("Código secreto").font(negrita(17.0)).color(TEXTO()));
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Usa el mismo código secreto de tu teléfono: escríbelo en el buscador de chats para ver \
+                         los chats restringidos. Para cambiarlo, hazlo en WhatsApp de tu teléfono \
+                         (Ajustes de chats restringidos).",
+                    )
+                    .font(fuente(14.0))
+                    .color(GRIS()),
+                );
+                ui.add_space(10.0);
+                if ui.add(egui::Button::new(egui::RichText::new("Entendido").color(Color32::BLACK)).fill(VERDE()).corner_radius(18)).clicked() {
+                    cerrar = true;
+                }
+            });
+        });
+        if cerrar {
+            guardar(&ctx, "popup-codigo", 0u8);
+        }
         return;
     }
     let actual = app.estado.lock().unwrap().datos.codigo_restringidos.clone();

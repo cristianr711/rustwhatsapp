@@ -142,7 +142,7 @@ fn icono_mic(p: &egui::Painter, c: Pos2, color: Color32, tachado: bool) {
 }
 
 /// Sube (o actualiza) la textura de un cuadro de video. Solo sube si el cuadro cambió.
-fn textura(ctx: &egui::Context, clave: &str, cuadro: &crate::videollamada::Cuadro) -> egui::TextureHandle {
+pub(crate) fn textura(ctx: &egui::Context, clave: &str, cuadro: &crate::videollamada::Cuadro) -> egui::TextureHandle {
     let id = egui::Id::new(("textura_video", clave));
     let guardada: Option<(egui::TextureHandle, u64, [usize; 2])> = ctx.data(|d| d.get_temp(id));
     let imagen = || egui::ColorImage::from_rgba_unmultiplied([cuadro.w, cuadro.h], &cuadro.rgba);

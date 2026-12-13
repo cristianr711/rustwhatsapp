@@ -3444,6 +3444,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pbkdf2"
+version = "0.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8ed6a7761f76e3b9f92dfb0a60a6a6477c61024b775147ff0973a02653abaf2"
+dependencies = [
+ "digest 0.10.7",
+ "hmac 0.12.1",
+]
+
+[[package]]
 name = "pem"
 version = "3.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4372,6 +4382,17 @@ dependencies = [
 
 [[package]]
 name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
+]
+
+[[package]]
+name = "sha2"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
@@ -5152,7 +5173,7 @@ dependencies = [
  "serde-big-array",
  "serde_json",
  "sha1 0.11.0",
- "sha2",
+ "sha2 0.11.3",
  "smallvec",
  "smoothutf8",
  "subtle",
@@ -5180,7 +5201,7 @@ dependencies = [
  "serde",
  "serde-big-array",
  "serde_json",
- "sha2",
+ "sha2 0.11.3",
  "subtle",
  "thiserror 2.0.21",
  "wacore-binary",
@@ -5216,7 +5237,7 @@ checksum = "1d49493a39fc2d8263aab71118dbb85a14b45a4651d98570f83c2956da3bf5b5"
 dependencies = [
  "proc-macro2",
  "quote",
- "sha2",
+ "sha2 0.11.3",
  "syn 3.0.10",
 ]
 
@@ -5242,7 +5263,7 @@ dependencies = [
  "portable-atomic",
  "rand 0.10.5",
  "serde",
- "sha2",
+ "sha2 0.11.3",
  "subtle",
  "thiserror 2.0.21",
  "wacore-binary",
@@ -5260,7 +5281,7 @@ dependencies = [
  "hkdf",
  "log",
  "rand 0.10.5",
- "sha2",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "wacore-binary",
  "wacore-libsignal",
@@ -5288,7 +5309,7 @@ dependencies = [
  "hashbrown 0.15.5",
  "heck",
  "serde",
- "sha2",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
 ]
 
@@ -5654,8 +5675,6 @@ dependencies = [
 [[package]]
 name = "whatsapp-rust"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "204a05d308aa7fc32e53ae4f0ffddce5e4c0722d6676eeb76375b066842e1dd6"
 dependencies = [
  "async-channel",
  "async-lock",
@@ -5682,7 +5701,7 @@ dependencies = [
  "send_wrapper",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.3",
  "smallvec",
  "thiserror 2.0.21",
  "tokio",
@@ -5711,12 +5730,14 @@ dependencies = [
  "log",
  "open",
  "opus-pure",
+ "pbkdf2",
  "qrcode",
  "rcgen",
  "rfd",
  "rodio",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "ureq",
  "whatsapp-rust",

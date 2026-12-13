@@ -16,6 +16,9 @@ whatsapp-rust = { version = "0.8", features = ["voip-mlow", "voip-relay-native"]
 async-channel = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "clipboard"] }
+# Verificar el código secreto de chats restringidos del teléfono (PBKDF2-HMAC-SHA512/384).
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha2 = "0.10"
 # Leer el portapapeles desde el menú del clic derecho ("Pegar").
 arboard = { version = "3.7", default-features = false }
 egui = "0.38"
@@ -58,3 +61,8 @@ codegen-units = 64
 [build-dependencies]
 # Icono incrustado en el .exe de Windows (solo se usa al compilar para Windows).
 winresource = "0.1"
+
+# whatsapp-rust con un parche pequeño (código secreto de chats restringidos). La carpeta la crea
+# `parches/preparar.sh` a partir de la versión original de crates.io + parches/*.patch.
+[patch.crates-io]
+whatsapp-rust = { path = "parches/whatsapp-rust" }

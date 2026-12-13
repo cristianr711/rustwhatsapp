@@ -1,0 +1,36 @@
+diff -ru a/src/client/app_state.rs b/src/client/app_state.rs
+--- a/src/client/app_state.rs	2026-12-13 17:42:23.270508695 -0500
++++ b/src/client/app_state.rs	2026-12-13 17:42:23.321335321 -0500
+@@ -4778,6 +4778,16 @@
+             return report("nct_salt", m, outcome, effect_detail);
+         }
+ 
++        // [parche whatsapp-rust-nativo] Ajuste de chats restringidos (código secreto del teléfono).
++        if m.index[0] == "setting_chatLock" && m.operation == wa::syncd_mutation::SyncdOperation::Set {
++            if let Some(v) = &m.action_value
++                && let Some(s) = v.chat_lock_settings.as_option()
++            {
++                *crate::CHAT_LOCK_SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(s.clone());
++                return report("chat_lock", m, AppStateDispatchOutcome::Event("ChatLockSettings"), effect_detail);
++            }
++        }
++
+         // Delegate chat-related mutations (mute, pin, archive, star, contact, etc.).
+         // Runs before the Set-only gate below because contact deletion arrives as
+         // a `Remove`; the handler claims nothing else on that operation.
+diff -ru a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs	2026-12-13 17:42:23.277771775 -0500
++++ b/src/lib.rs	2026-12-13 17:42:23.318656430 -0500
+@@ -461,6 +461,12 @@
+ pub use wacore::time::{self, Timestamp};
+ pub use waproto::protobuf;
+ 
++/// [parche whatsapp-rust-nativo] Último ajuste de chats restringidos (`setting_chatLock`) recibido por
++/// app state: trae el código secreto del teléfono ya transformado (PBKDF2), para verificar el que
++/// escribe el usuario. La librería original lo descarta.
++pub static CHAT_LOCK_SETTINGS: std::sync::Mutex<Option<waproto::whatsapp::ChatLockSettings>> =
++    std::sync::Mutex::new(None);
++
+ pub mod cache;
+ pub use cache::Freshness;
+ pub mod portable_cache;

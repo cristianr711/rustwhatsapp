@@ -253,6 +253,99 @@ pub struct Datos {
     /// Código secreto local para ver los chats restringidos (vacío = sin configurar).
     #[serde(default)]
     pub codigo_restringidos: String,
+    /// Código secreto del TELÉFONO (llega por app state, ya transformado con PBKDF2). Si está, manda
+    /// sobre el local: el usuario escribe el mismo código que en su teléfono.
+    #[serde(default)]
+    pub codigo_telefono: Option<CodigoTelefono>,
+}
+
+/// Código secreto de chats restringidos del teléfono: PBKDF2(código, sal, iteraciones) = `datos`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct CodigoTelefono {
+    /// 1 = PBKDF2-HMAC-SHA512, 2 = PBKDF2-HMAC-SHA384.
+    pub transformador: i32,
+    pub sal: Vec<u8>,
+    pub iteraciones: u32,
+    pub datos: Vec<u8>,
+}
+
+impl CodigoTelefono {
+    /// Lee el ajuste de la librería (parche) si llegó.
+    pub fn desde_libreria() -> Option<Self> {
+        use whatsapp_rust::waproto::whatsapp::user_password::transformer_arg::value::Value;
+        let ajustes = whatsapp_rust::CHAT_LOCK_SETTINGS.lock().ok()?.clone()?;
+        let up = ajustes.secret_code.as_option()?;
+        let transformador = up.transformer.map(|t| t as i32).unwrap_or(0);
+        let datos = up.transformed_data.clone()?;
+        let mut sal = Vec::new();
+        let mut iteraciones = 0;
+        let mut claves = Vec::new();
+        for arg in &up.transformer_arg {
+            let clave = arg.key.clone().unwrap_or_default();
+            match arg.value.as_option().and_then(|v| v.value.as_ref()) {
+                Some(Value::AsBlob(b)) => {
+                    claves.push(format!("{clave}=blob[{}]", b.len()));
+                    if clave.to_lowercase().contains("salt") || sal.is_empty() {
+                        sal = b.clone();
+                    }
+                }
+                Some(Value::AsUnsignedInteger(n)) => {
+                    claves.push(format!("{clave}={n}"));
+                    iteraciones = *n;
+                }
+                _ => claves.push(format!("{clave}=?")),
+            }
+        }
+        log::info!(
+            "código de chats restringidos del teléfono: transformador={transformador} codificación={:?} args=[{}] datos={} bytes",
+            up.encoding,
+            claves.join(", "),
+            datos.len()
+        );
+        (transformador != 0 && iteraciones > 0 && !sal.is_empty()).then_some(Self { transformador, sal, iteraciones, datos })
+    }
+
+    /// Como `desde_libreria`, pero solo la primera vez que llega cada ajuste (para no repetir el log).
+    pub fn desde_libreria_si_cambio() -> Option<Self> {
+        static VISTO: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+        let datos = whatsapp_rust::CHAT_LOCK_SETTINGS
+            .lock()
+            .ok()?
+            .as_ref()?
+            .secret_code
+            .as_option()?
+            .transformed_data
+            .clone()?;
+        let mut v = VISTO.lock().unwrap();
+        if v.as_ref() == Some(&datos) {
+            return None;
+        }
+        *v = Some(datos);
+        drop(v);
+        Self::desde_libreria()
+    }
+
+    /// ¿El código escrito coincide? (se guarda el último resultado: PBKDF2 es lento a propósito).
+    pub fn coincide(&self, codigo: &str) -> bool {
+        static CACHE: Mutex<Option<(String, Vec<u8>, bool)>> = Mutex::new(None);
+        if codigo.is_empty() {
+            return false;
+        }
+        if let Some((c, d, r)) = CACHE.lock().unwrap().as_ref() {
+            if c == codigo && *d == self.datos {
+                return *r;
+            }
+        }
+        let mut salida = vec![0u8; self.datos.len()];
+        match self.transformador {
+            1 => pbkdf2::pbkdf2_hmac::<sha2::Sha512>(codigo.as_bytes(), &self.sal, self.iteraciones, &mut salida),
+            2 => pbkdf2::pbkdf2_hmac::<sha2::Sha384>(codigo.as_bytes(), &self.sal, self.iteraciones, &mut salida),
+            _ => return false,
+        }
+        let r = salida == self.datos;
+        *CACHE.lock().unwrap() = Some((codigo.to_string(), self.datos.clone(), r));
+        r
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -327,6 +420,20 @@ pub struct Estado {
 pub type Compartido = Arc<Mutex<Estado>>;
 
 static CTX: OnceLock<egui::Context> = OnceLock::new();
+/// El estado compartido, para hilos sueltos que solo necesitan dejar un aviso.
+static GLOBAL: OnceLock<Compartido> = OnceLock::new();
+
+pub fn registrar_global(e: &Compartido) {
+    let _ = GLOBAL.set(e.clone());
+}
+
+/// Aviso flotante desde cualquier hilo.
+pub fn avisar_global(texto: String) {
+    if let Some(e) = GLOBAL.get() {
+        e.lock().unwrap().aviso = Some(texto);
+        redibujar();
+    }
+}
 
 pub fn registrar_ctx(ctx: egui::Context) {
     let _ = CTX.set(ctx);

@@ -169,6 +169,59 @@ pub fn abrir_camara() -> Result<async_channel::Receiver<Vec<u8>>, String> {
     Ok(rx)
 }
 
+/// Solo vista de la cámara (para "Cámara" del menú de adjuntar: tomar una foto). 640x480, en espejo.
+pub fn abrir_vista() -> Result<(), String> {
+    const W: usize = 640;
+    const H: usize = 480;
+    matar(&CAMARA);
+    let oyente = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("vista de cámara: {e}"))?;
+    let puerto = oyente.local_addr().map_err(|e| e.to_string())?.port();
+    let mut args: Vec<String> = vec!["-q".into()];
+    args.extend(fuente_camara());
+    let resto = format!(
+        "! videoconvert ! videoscale ! videorate ! video/x-raw,width={W},height={H},framerate=20/1 \
+         ! videoflip method=horizontal-flip ! videoconvert ! video/x-raw,format=RGBA \
+         ! tcpclientsink host=127.0.0.1 port={puerto} sync=false"
+    );
+    args.extend(resto.split_whitespace().map(String::from));
+    let hijo = crate::sistema::programa("gst-launch-1.0")
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("no se pudo abrir la cámara (gst-launch-1.0): {e}"))?;
+    *CAMARA.lock().unwrap() = Some(hijo);
+    *PROPIO.lock().unwrap() = None;
+    std::thread::spawn(move || {
+        let Ok((mut con, _)) = oyente.accept() else { return };
+        let mut n = 0u64;
+        loop {
+            let mut buf = vec![0u8; W * H * 4];
+            if con.read_exact(&mut buf).is_err() {
+                break;
+            }
+            n += 1;
+            *PROPIO.lock().unwrap() = Some(Cuadro { rgba: std::sync::Arc::new(buf), w: W, h: H, n, llegada: Instant::now() });
+            estado::redibujar();
+        }
+    });
+    Ok(())
+}
+
+/// Guarda el cuadro actual de la vista como JPEG (sin el espejo) y devuelve la ruta.
+pub fn guardar_foto() -> Result<std::path::PathBuf, String> {
+    let c = cuadro_propio().ok_or("La cámara todavía no muestra imagen")?;
+    let img = image::RgbaImage::from_raw(c.w as u32, c.h as u32, (*c.rgba).clone()).ok_or("cuadro inválido")?;
+    let img = image::imageops::flip_horizontal(&img);
+    let ruta = estado::dir_cache("enviar").join(format!("foto-{}.jpg", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+    image::DynamicImage::ImageRgba8(img)
+        .to_rgb8()
+        .save_with_format(&ruta, image::ImageFormat::Jpeg)
+        .map_err(|e| format!("No se pudo guardar la foto: {e}"))?;
+    Ok(ruta)
+}
+
 pub fn cerrar_camara() {
     matar(&CAMARA);
     *PROPIO.lock().unwrap() = None;

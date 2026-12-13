@@ -3089,28 +3089,20 @@ fn menu_adjuntar(app: &mut App, ctx: &egui::Context, ancla: Pos2, r_clip: Rect, 
                 }
             });
         });
+    use super::adjuntar::{self, Tipo};
     match elegido {
-        Some(0) => {
+        Some(k) => {
             app.menu_adjuntar = false;
-            app.selector = Some(SelectorArchivos {
-                dir: dirs::home_dir().unwrap_or_default(),
-                solo_imagenes: false,
-                chat: d.id.clone(),
-                texto: String::new(),
-            });
-        }
-        Some(1) => {
-            app.menu_adjuntar = false;
-            app.selector = Some(SelectorArchivos {
-                dir: dirs::picture_dir().or_else(dirs::home_dir).unwrap_or_default(),
-                solo_imagenes: true,
-                chat: d.id.clone(),
-                texto: String::new(),
-            });
-        }
-        Some(_) => {
-            app.menu_adjuntar = false;
-            app.estado.lock().unwrap().aviso = Some("Todavía no disponible en este cliente".into());
+            match k {
+                0 => adjuntar::elegir(&d.id, Tipo::Documento),
+                1 => adjuntar::elegir(&d.id, Tipo::FotoVideo),
+                2 => adjuntar::abrir_camara(&d.id),
+                3 => adjuntar::elegir(&d.id, Tipo::Audio),
+                4 => adjuntar::abrir_contacto(&d.id),
+                5 => adjuntar::abrir_encuesta(&d.id),
+                6 => adjuntar::abrir_evento(&d.id),
+                _ => adjuntar::elegir(&d.id, Tipo::Sticker),
+            }
         }
         None => {
             if presion_fuera(ctx, &[area.response.rect, r_clip]) {

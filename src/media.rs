@@ -158,10 +158,48 @@ pub fn extraer(id: &str, msg: &wa::Message) -> Option<(String, Option<Media>)> {
     if m.location_message.as_option().is_some() {
         return Some(("📍 Ubicación".into(), None));
     }
-    if m.contact_message.as_option().is_some() {
-        return Some(("👤 Contacto".into(), None));
+    if let Some(c) = m.contact_message.as_option() {
+        return Some((format!("👤 {}", c.display_name.clone().unwrap_or_else(|| "Contacto".into())), None));
+    }
+    // Encuestas (todas las versiones) y eventos: se muestran como texto.
+    for p in [&m.poll_creation_message, &m.poll_creation_message_v2, &m.poll_creation_message_v3, &m.poll_creation_message_v5] {
+        if let Some(p) = p.as_option() {
+            let ops: Vec<String> = p.options.iter().filter_map(|o| o.option_name.clone()).collect();
+            let multiple = p.selectable_options_count.unwrap_or(0) != 1;
+            return Some((texto_encuesta(p.name.as_deref().unwrap_or(""), &ops, multiple), None));
+        }
+    }
+    if let Some(ev) = m.event_message.as_option() {
+        let lugar = ev.location.as_option().and_then(|l| l.name.clone());
+        return Some((texto_evento(ev.name.as_deref().unwrap_or("Evento"), ev.description.as_deref(), ev.start_time, lugar.as_deref()), None));
     }
     None
+}
+
+/// Texto con que se muestra una encuesta en el chat.
+pub fn texto_encuesta(pregunta: &str, opciones: &[String], multiple: bool) -> String {
+    let mut t = format!("📊 Encuesta: {pregunta}");
+    for o in opciones {
+        t.push_str(&format!("\n   ○ {o}"));
+    }
+    t.push_str(if multiple { "\n(se pueden elegir varias)" } else { "\n(elige una)" });
+    t
+}
+
+/// Texto con que se muestra un evento en el chat.
+pub fn texto_evento(nombre: &str, descripcion: Option<&str>, inicio: Option<i64>, lugar: Option<&str>) -> String {
+    let mut t = format!("📅 Evento: {nombre}");
+    if let Some(i) = inicio.and_then(|i| chrono::DateTime::from_timestamp(i, 0)) {
+        let local = i.with_timezone(&chrono::Local);
+        t.push_str(&format!("\n🕒 {}", local.format("%d/%m/%Y %H:%M")));
+    }
+    if let Some(l) = lugar.filter(|l| !l.trim().is_empty()) {
+        t.push_str(&format!("\n📍 {l}"));
+    }
+    if let Some(d) = descripcion.filter(|d| !d.trim().is_empty()) {
+        t.push_str(&format!("\n{d}"));
+    }
+    t
 }
 
 /// Extensión de archivo para guardar en caché.

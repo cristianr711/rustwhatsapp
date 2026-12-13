@@ -148,12 +148,15 @@ Necesitas [Rust](https://rustup.rs) estable.
 ```bash
 git clone https://github.com/cristianr711/rustwhatsapp.git
 cd rustwhatsapp
+bash parches/preparar.sh   # descarga whatsapp-rust 0.8.0 y le aplica un parche pequeño
 cargo build --release
 ./install.sh          # Linux: copia la app a ~/.local/bin y la añade al menú
 ```
 
 - En Linux, si no tienes `libasound2-dev`, la carpeta `sistema/` permite compilar el audio igual.
 - La primera compilación tarda (la librería de WhatsApp es grande). Con poca RAM usa `cargo build --release -j 2`.
+- `parches/preparar.sh` baja la librería `whatsapp-rust` original de crates.io (comprobando su huella) y le aplica
+  `parches/whatsapp-rust-0.8.0.patch`, que deja leer el código secreto de los chats restringidos del teléfono.
 - GitHub Actions compila automáticamente Linux, Windows y macOS en cada cambio (`.github/workflows/compilar.yml`).
 
 ## 🤖 Control desde Claude (MCP)

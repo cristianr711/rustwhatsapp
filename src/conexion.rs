@@ -30,6 +30,13 @@ pub enum Comando {
     MarcarLeido { chat: String, mensajes: Vec<(String, String)> },
     /// Enviar una foto o un documento desde el disco.
     EnviarArchivo { chat: String, ruta: PathBuf, como_documento: bool, texto: String },
+    /// Menú de adjuntar: video, audio, sticker (de una imagen), contacto, encuesta y evento.
+    EnviarVideo { chat: String, ruta: PathBuf, texto: String },
+    EnviarAudio { chat: String, ruta: PathBuf },
+    CrearSticker { chat: String, ruta: PathBuf },
+    EnviarContacto { chat: String, nombre: String, numero: String },
+    CrearEncuesta { chat: String, pregunta: String, opciones: Vec<String>, multiple: bool },
+    CrearEvento { chat: String, nombre: String, descripcion: String, inicio: i64, lugar: String },
     CerrarSesion,
     /// Pedir al teléfono el historial de un chat (`anteriores` = mensajes más viejos que los que tengo;
     /// si es false, re-pide los últimos para completar fotos/audios de mensajes viejos).
@@ -144,7 +151,17 @@ async fn bucle(estado: Compartido, mut rx: mpsc::UnboundedReceiver<Comando>) {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(3)).await;
-                e.lock().unwrap().guardar_si_hace_falta();
+                // Código secreto de chats restringidos del teléfono (llega por app state).
+                let nuevo = estado::CodigoTelefono::desde_libreria_si_cambio();
+                let mut g = e.lock().unwrap();
+                if let Some(c) = nuevo {
+                    if g.datos.codigo_telefono.as_ref() != Some(&c) {
+                        log::info!("guardado el código de chats restringidos del teléfono");
+                        g.datos.codigo_telefono = Some(c);
+                        g.sucio = true;
+                    }
+                }
+                g.guardar_si_hace_falta();
             }
         });
     }
@@ -1184,6 +1201,44 @@ fn atender(
                         log::warn!("No se pudo marcar como leído: {err}");
                     }
                 }
+            });
+        }
+        Comando::EnviarVideo { chat, ruta, texto } => {
+            tokio::spawn(async move {
+                let res = crate::adjuntos::enviar_video(&client, &chat, &ruta, &texto).await;
+                agregar_enviado(&estado, &chat, res.map(|(id, m)| (id, texto, Some(m))));
+            });
+        }
+        Comando::EnviarAudio { chat, ruta } => {
+            tokio::spawn(async move {
+                let res = crate::adjuntos::enviar_audio(&client, &chat, &ruta).await;
+                agregar_enviado(&estado, &chat, res.map(|(id, m)| (id, String::new(), Some(m))));
+            });
+        }
+        Comando::CrearSticker { chat, ruta } => {
+            tokio::spawn(async move {
+                let res = crate::adjuntos::enviar_sticker(&client, &chat, &ruta).await;
+                agregar_enviado(&estado, &chat, res.map(|(id, m)| (id, String::new(), Some(m))));
+            });
+        }
+        Comando::EnviarContacto { chat, nombre, numero } => {
+            tokio::spawn(async move {
+                let res = crate::adjuntos::enviar_contacto(&client, &chat, &nombre, &numero).await;
+                agregar_enviado(&estado, &chat, res.map(|id| (id, format!("👤 {nombre}"), None)));
+            });
+        }
+        Comando::CrearEncuesta { chat, pregunta, opciones, multiple } => {
+            tokio::spawn(async move {
+                let res = crate::adjuntos::crear_encuesta(&client, &chat, &pregunta, &opciones, multiple).await;
+                let texto = media::texto_encuesta(&pregunta, &opciones, multiple);
+                agregar_enviado(&estado, &chat, res.map(|id| (id, texto, None)));
+            });
+        }
+        Comando::CrearEvento { chat, nombre, descripcion, inicio, lugar } => {
+            tokio::spawn(async move {
+                let res = crate::adjuntos::crear_evento(&client, &chat, &nombre, &descripcion, inicio, None, &lugar).await;
+                let texto = media::texto_evento(&nombre, Some(&descripcion), Some(inicio), Some(&lugar));
+                agregar_enviado(&estado, &chat, res.map(|id| (id, texto, None)));
             });
         }
         Comando::EnviarArchivo { chat, ruta, como_documento, texto } => {
@@ -2408,5 +2463,19 @@ async fn resolver_lids(client: &Arc<Client>, estado: &Compartido) {
         }
         log::info!("Contactos consultados: {} (LID nuevos: {nuevos})", numeros.len());
     }
+    estado::redibujar();
+}
+
+/// Pone en el chat un mensaje que acabo de enviar (o el error como aviso).
+fn agregar_enviado(estado: &Compartido, chat: &str, res: Result<(String, String, Option<Media>), String>) {
+    let mut e = estado.lock().unwrap();
+    match res {
+        Ok((id, texto, m)) => e.agregar(chat, mensaje_propio(id, texto, m, None, true), false),
+        Err(err) => {
+            log::warn!("envío: {err}");
+            e.aviso = Some(err);
+        }
+    }
+    drop(e);
     estado::redibujar();
 }
