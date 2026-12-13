@@ -117,6 +117,32 @@ fn cambiar_fase(estado: &Compartido, fase: &str, conectada: bool) {
 
 /// Sigue la llamada en curso: actualiza la fase y limpia todo al terminar.
 fn vigilar(handle: CallHandle, estado: Compartido) {
+    // Registro de eventos de la llamada (para saber por qué se corta).
+    let motivo: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    if let Some(mut eventos) = handle.take_events() {
+        let motivo = motivo.clone();
+        tokio::spawn(async move {
+            while let Ok(ev) = eventos.recv().await {
+                let texto = format!("{ev:?}");
+                if texto.starts_with("RtcpReceived") {
+                    continue;
+                }
+                log::info!("llamada evento: {}", texto.chars().take(300).collect::<String>());
+                let fallo = if texto.starts_with("RelayAllocateFailed") || texto.starts_with("RelayAllocateTimedOut") {
+                    Some("no se pudo conectar con el servidor de llamadas")
+                } else if texto.starts_with("MediaSetupFailed") {
+                    Some("falló el audio de la llamada")
+                } else if texto.starts_with("RelayReconnectTimedOut") {
+                    Some("se perdió la conexión")
+                } else {
+                    None
+                };
+                if let Some(f) = fallo {
+                    *motivo.lock().unwrap() = Some(f.to_string());
+                }
+            }
+        });
+    }
     tokio::spawn(async move {
         let h2 = handle.clone();
         let e2 = estado.clone();
@@ -140,6 +166,7 @@ fn vigilar(handle: CallHandle, estado: Compartido) {
         });
         handle.wait_ended().await;
         vigia.abort();
+        log::info!("llamada terminada: fase={:?} stats={:?}", handle.phase(), handle.media_stats());
         cerrar_audio();
         *ACTUAL.lock().unwrap() = None;
         let fin = estado.lock().unwrap().llamada.as_ref().map(|l| (l.jid.clone(), l.entrante, l.video, l.inicio));
@@ -147,7 +174,10 @@ fn vigilar(handle: CallHandle, estado: Compartido) {
             let duracion = inicio.map(|i| i.elapsed().as_secs() as i64).unwrap_or(0);
             let mut e = estado.lock().unwrap();
             e.agregar_llamada(estado::Llamada { jid, ts: chrono::Utc::now().timestamp(), entrante, video, perdida: false, duracion });
-            e.aviso = Some("Llamada finalizada".into());
+            e.aviso = Some(match motivo.lock().unwrap().take() {
+                Some(m) if inicio.is_none() => format!("Llamada finalizada: {m}"),
+                _ => "Llamada finalizada".into(),
+            });
         }
         poner_estado(&estado, None);
     });
@@ -201,13 +231,16 @@ pub async fn llamar(client: Arc<Client>, estado: Compartido, jid: String, video:
         }
     };
     let voip = client.voip();
+    log::info!("llamada saliente a {jid} (video={video})");
     match voip.call(&destino).audio(fuente, sumidero).start().await {
         Ok(h) => {
+            log::info!("llamada {} iniciada, fase={:?}", h.call_id(), h.phase());
             *ACTUAL.lock().unwrap() = Some(h.clone());
             vigilar(h, estado);
             Ok(())
         }
         Err(e) => {
+            log::warn!("llamada a {jid} falló al empezar: {e:?}");
             cerrar_audio();
             poner_estado(&estado, None);
             Err(format!("no se pudo llamar: {e}"))

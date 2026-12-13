@@ -104,6 +104,23 @@ fn guardar_pila(ctx: &egui::Context, p: Pila) {
 
 /// Panel abierto ahora para este chat (el de arriba de la pila).
 pub fn panel_abierto(ctx: &egui::Context, chat: &str) -> Option<PanelDer> {
+    // Pruebas: WHATSAPP_PANEL=info|archivos|destacados|estilo|temporales abre ese panel al iniciar.
+    static PRUEBA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if let Ok(v) = std::env::var("WHATSAPP_PANEL") {
+        if !PRUEBA.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let grupo = chat.ends_with("@g.us");
+            let info = if grupo { PanelDer::InfoGrupo } else { PanelDer::InfoContacto };
+            let mut paneles = vec![info];
+            match v.as_str() {
+                "archivos" => paneles.push(PanelDer::Archivos),
+                "destacados" => paneles.push(PanelDer::Destacados),
+                "estilo" => paneles = vec![PanelDer::Estilo],
+                "temporales" => paneles = vec![PanelDer::Temporales],
+                _ => {}
+            }
+            guardar_pila(ctx, Pila { chat: chat.to_string(), paneles });
+        }
+    }
     let p = leer_pila(ctx);
     if p.chat == chat { p.paneles.last().cloned() } else { None }
 }
@@ -1398,13 +1415,15 @@ fn archivos(app: &mut App, ui: &mut Ui, mensajes: &[Mensaje]) {
 
     ui.add_space(24.0);
     let ancho = ui.available_width();
-    let g = ui.painter().layout_no_wrap("Visualiza los archivos multimedia de todos los chats.".into(), fuente(14.0), VERDE());
+    let mut job = egui::text::LayoutJob::simple("Visualiza los archivos multimedia de todos los chats.".into(), fuente(14.0), VERDE(), (ancho - 24.0).max(60.0));
+    job.halign = egui::Align::Center;
+    let g = ui.painter().layout_job(job);
     let (r, _) = ui.allocate_exact_size(vec2(ancho, g.size().y + 10.0), Sense::hover());
     let rl = Rect::from_center_size(r.center(), g.size() + vec2(8.0, 6.0));
     let resp = ui
         .interact(rl, ui.id().with("ver_multimedia_todos"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    ui.painter().galley(r.center() - g.size() / 2.0, g, VERDE());
+    ui.painter().galley(pos2(r.center().x, r.center().y - g.size().y / 2.0), g, VERDE());
     if resp.clicked() {
         app.multimedia_abierto = true;
     }

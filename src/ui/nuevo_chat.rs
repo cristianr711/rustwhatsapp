@@ -608,7 +608,8 @@ fn nuevo_contacto(app: &mut App, ui: &mut Ui) {
             });
             // Interruptor "Sincronizar contacto con el teléfono".
             let (rect, resp) = ui.allocate_exact_size(vec2(ancho, 62.0), Sense::click());
-            ui.painter().text(pos2(rect.left() + x_campo, rect.top() + 18.0), Align2::LEFT_CENTER, "Sincronizar contacto con el teléfono", fuente(15.0), TEXTO());
+            let g = super::una_linea(ui, "Sincronizar contacto con el teléfono", fuente(15.0), TEXTO(), rect.width() - x_campo - 70.0);
+            ui.painter().galley(pos2(rect.left() + x_campo, rect.top() + 18.0 - g.size().y / 2.0), g, TEXTO());
             let g = ui.painter().layout(
                 "Se añadirá este contacto a la libreta de contactos de tu teléfono.".into(),
                 fuente(13.0),

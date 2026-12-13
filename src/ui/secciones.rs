@@ -266,6 +266,14 @@ fn enlace_verde(ui: &mut Ui, pos: Pos2, alinear: Align2, texto: &str, f: FontId,
 /// "🔒 Tus … están cifrados de extremo a extremo" centrado en `cx`.
 fn pie_cifrado(p: &Painter, cx: f32, y: f32, texto: &str) {
     let w = ancho_texto(p, texto, fuente(14.0));
+    // Si no cabe en el panel (ventana angosta), se parte en varias líneas centradas.
+    let disponible = (p.clip_rect().width() - 40.0).max(120.0);
+    if w + 22.0 > disponible {
+        let yf = texto_centrado(p, cx, y - 8.0, texto, fuente(13.0), GRIS(), disponible - 20.0);
+        let _ = yf;
+        iconos::candado(p, pos2(cx, y - 20.0), 14.0, GRIS());
+        return;
+    }
     let x0 = cx - (w + 22.0) / 2.0;
     iconos::candado(p, pos2(x0 + 7.0, y), 15.0, GRIS());
     p.text(pos2(x0 + 22.0, y), Align2::LEFT_CENTER, texto, fuente(14.0), GRIS());
@@ -704,6 +712,26 @@ pub fn pantalla_qr(app: &mut App, ui: &mut Ui, fase: &Fase) {
         logo_whatsapp(&p, pos2(r.left() + 44.0, r.top() + 40.0), 13.0, VERDE());
         p.text(pos2(r.left() + 66.0, r.top() + 40.0), Align2::LEFT_CENTER, "WhatsApp", negrita(22.0), VERDE());
 
+        // Arriba a la derecha: volver a otra cuenta (si se dio "Añadir cuenta" por error).
+        let hay_otras = crate::estado::listar_cuentas()
+            .iter()
+            .any(|c| c.id != crate::estado::cuenta_activa() && !c.jid.is_empty());
+        if hay_otras {
+            let b = Rect::from_min_size(pos2(r.right() - 32.0 - 190.0, r.top() + 22.0), vec2(190.0, 38.0));
+            let id_menu = Id::new("menu_cuentas");
+            if pildora(ui, b, "qr-cuentas", CAMPO(), "Cambiar de cuenta", negrita(14.0), TEXTO(), Some(DIVISOR())).clicked() {
+                let abierto: bool = ui.ctx().data(|d| d.get_temp(id_menu).unwrap_or(false));
+                ui.ctx().data_mut(|d| d.insert_temp(id_menu, !abierto));
+            }
+            if ui.ctx().data(|d| d.get_temp::<bool>(id_menu).unwrap_or(std::env::var_os("WHATSAPP_MENU_CUENTAS").is_some())) {
+                app.menu_cuentas(ui.ctx(), pos2(b.right() - 336.0, b.bottom() + 8.0), true, b);
+            }
+        }
+
+        // ¿Inicio de sesión con número de teléfono?
+        let modo_tel: bool = leer(ui.ctx(), "qr_modo_tel").unwrap_or(std::env::var_os("WHATSAPP_QR_TELEFONO").is_some());
+        let codigo_tel = app.estado.lock().unwrap().codigo_vinculacion.clone();
+
         // Tarjeta central.
         let lado_qr = 240.0;
         let pad = 52.0;
@@ -725,6 +753,13 @@ pub fn pantalla_qr(app: &mut App, ui: &mut Ui, fase: &Fase) {
             &[("Toca ", false), ("Dispositivos vinculados", true), (" y, luego, ", false), ("Vincular dispositivo", true), (".", false)],
             &[("Escanea el código QR para confirmar.", false)],
         ];
+        let pasos_tel: [&[(&str, bool)]; 4] = [
+            &[("Abre WhatsApp ", false), ("en tu teléfono.", false)],
+            &[("En Android, toca ", false), ("Menú", true), (" ⋮. En iPhone, toca ", false), ("Ajustes", true), (" ⚙.", false)],
+            &[("Toca ", false), ("Dispositivos vinculados", true), (" y, luego, ", false), ("Vincular dispositivo", true), (".", false)],
+            &[("Toca ", false), ("Vincular con el número de teléfono", true), (" e ingresa el código que aparece aquí.", false)],
+        ];
+        let pasos = if modo_tel { pasos_tel } else { pasos };
         for (i, partes) in pasos.iter().enumerate() {
             let c = pos2(x + 16.0, y + 14.0);
             p.circle_stroke(c, 15.0, Stroke::new(1.3, GRIS()));
@@ -743,6 +778,77 @@ pub fn pantalla_qr(app: &mut App, ui: &mut Ui, fase: &Fase) {
 
         // Columna derecha: QR o estado de la conexión.
         let qr = Rect::from_min_size(pos2(tarjeta.right() - pad - lado_qr, tarjeta.top() + pad), Vec2::splat(lado_qr));
+        if modo_tel {
+            p.rect_filled(qr, 12.0, CAMPO());
+            match codigo_tel.as_deref() {
+                Some(c) if !c.is_empty() => {
+                    // Código de 8 letras: "ABCD-EFGH".
+                    p.text(pos2(qr.center().x, qr.top() + 40.0), Align2::CENTER_CENTER, "Ingresa este código", fuente(15.0), GRIS());
+                    let letras: Vec<char> = c.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+                    let caja = 24.0;
+                    let sep = 3.0;
+                    let total = 8.0 * caja + 7.0 * sep + 12.0;
+                    let mut cx = qr.center().x - total / 2.0;
+                    for (i, l) in letras.iter().enumerate() {
+                        if i == 4 {
+                            p.text(pos2(cx + 3.0, qr.top() + 100.0), Align2::CENTER_CENTER, "-", negrita(20.0), GRIS());
+                            cx += 12.0;
+                        }
+                        let rc = Rect::from_min_size(pos2(cx, qr.top() + 80.0), vec2(caja, 40.0));
+                        p.rect_filled(rc, 6.0, FONDO_RIEL());
+                        p.text(rc.center(), Align2::CENTER_CENTER, l.to_string(), negrita(20.0), TEXTO());
+                        cx += caja + sep;
+                    }
+                    texto_centrado(&p, qr.center().x, qr.top() + 146.0, "El código vence en unos minutos.", fuente(13.0), GRIS(), lado_qr - 24.0);
+                    let b = Rect::from_center_size(pos2(qr.center().x, qr.bottom() - 34.0), vec2(170.0, 36.0));
+                    if pildora(ui, b, "qr-tel-otro", FONDO_RIEL(), "Cambiar número", negrita(13.5), VERDE(), None).clicked() {
+                        app.estado.lock().unwrap().codigo_vinculacion = None;
+                    }
+                }
+                Some(_) => {
+                    ui.put(Rect::from_center_size(qr.center() - vec2(0.0, 14.0), Vec2::splat(44.0)), egui::Spinner::new().size(44.0).color(VERDE()));
+                    p.text(qr.center() + vec2(0.0, 36.0), Align2::CENTER_CENTER, "Pidiendo el código…", fuente(15.0), GRIS());
+                }
+                None => {
+                    texto_centrado(
+                        &p,
+                        qr.center().x,
+                        qr.top() + 24.0,
+                        "Escribe tu número de teléfono con el indicativo del país.",
+                        fuente(14.0),
+                        GRIS(),
+                        lado_qr - 32.0,
+                    );
+                    let mut numero: String = leer(ui.ctx(), "qr_tel_numero").unwrap_or_else(|| "+57 ".to_string());
+                    let campo = Rect::from_center_size(pos2(qr.center().x, qr.top() + 116.0), vec2(lado_qr - 36.0, 40.0));
+                    p.rect_filled(campo, 8.0, FONDO_RIEL());
+                    p.hline(campo.x_range(), campo.bottom(), Stroke::new(2.0, VERDE()));
+                    let resp = ui.put(
+                        campo.shrink2(vec2(10.0, 8.0)),
+                        egui::TextEdit::singleline(&mut numero)
+                            .frame(egui::Frame::NONE)
+                            .font(fuente(18.0))
+                            .text_color(TEXTO())
+                            .hint_text("+57 300 1234567")
+                            .char_limit(22),
+                    );
+                    guardar(ui.ctx(), "qr_tel_numero", numero.clone());
+                    let digitos = numero.chars().filter(|c| c.is_ascii_digit()).count();
+                    let valido = (8..=15).contains(&digitos);
+                    let b = Rect::from_center_size(pos2(qr.center().x, qr.bottom() - 40.0), vec2(150.0, 40.0));
+                    let fondo = if valido { VERDE() } else { FONDO_RIEL() };
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (pildora(ui, b, "qr-tel-siguiente", fondo, "Siguiente", negrita(14.5), if valido { Color32::BLACK } else { GRIS() }, None).clicked() || enter)
+                        && valido
+                    {
+                        if matches!(fase, Fase::Desconectado(_)) {
+                            app.estado.lock().unwrap().codigo_vinculacion = Some(String::new());
+                        }
+                        app.enviar(Comando::CodigoTelefono(numero));
+                    }
+                }
+            }
+        } else {
         match fase {
             Fase::Qr(codigo) => dibujar_qr(&p, qr, codigo),
             Fase::Desconectado(motivo) => {
@@ -759,6 +865,7 @@ pub fn pantalla_qr(app: &mut App, ui: &mut Ui, fase: &Fase) {
                 p.text(qr.center() + vec2(0.0, 36.0), Align2::CENTER_CENTER, "Conectando…", fuente(15.0), GRIS());
             }
         }
+        }
 
         // "Mantener la sesión iniciada" (casilla) y enlace decorativo.
         let mantener: bool = leer(ui.ctx(), "qr_mantener").unwrap_or(true);
@@ -771,9 +878,9 @@ pub fn pantalla_qr(app: &mut App, ui: &mut Ui, fase: &Fase) {
         if rm.clicked() {
             guardar(ui.ctx(), "qr_mantener", !mantener);
         }
-        let enlace = "Iniciar sesión con número de teléfono ›";
+        let enlace = if modo_tel { "Iniciar sesión con código QR ›" } else { "Iniciar sesión con número de teléfono ›" };
         if enlace_verde(ui, pos2(qr.center().x, qr.bottom() + 76.0), Align2::CENTER_CENTER, enlace, negrita(14.5), "qr-telefono").clicked() {
-            aviso(app, "Solo está disponible el inicio de sesión con código QR");
+            guardar(ui.ctx(), "qr_modo_tel", !modo_tel);
         }
 
         // Pie.

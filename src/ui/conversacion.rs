@@ -854,7 +854,7 @@ fn pantalla_vacia(ui: &mut Ui) {
     );
 
     // Pie: candado + texto, centrados.
-    let g = p.layout_no_wrap("Tus mensajes personales están cifrados de extremo a extremo".into(), fuente(13.0), GRIS());
+    let g = p.layout("Tus mensajes personales están cifrados de extremo a extremo".into(), fuente(13.0), GRIS(), (r.width() - 70.0).max(120.0));
     let ancho = 14.0 + 6.0 + g.size().x;
     let x0 = r.center().x - ancho / 2.0;
     let y = r.bottom() - 40.0;

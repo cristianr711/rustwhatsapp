@@ -994,8 +994,8 @@ impl App {
             self.abrir_chat(META_AI);
         }
 
-        // Selector de cuentas (como Karere): encima de multimedia.
-        let c_cuentas = pos2(x, r.bottom() - 118.0);
+        // Selector de cuentas (como Karere): arriba, debajo de Meta AI.
+        let c_cuentas = pos2(x, c_ai.y + 48.0);
         let rcu = ui.interact(Rect::from_center_size(c_cuentas, Vec2::splat(40.0)), ui.id().with("riel-cuentas"), Sense::click());
         let id_menu = egui::Id::new("menu_cuentas");
         // Pruebas: WHATSAPP_MENU_CUENTAS=1 lo abre al iniciar.
@@ -1012,7 +1012,7 @@ impl App {
             ui.ctx().data_mut(|d| d.insert_temp(id_menu, !abierto));
         }
         if abierto {
-            self.menu_cuentas(ui.ctx(), pos2(c_cuentas.x + 30.0, c_cuentas.y));
+            self.menu_cuentas(ui.ctx(), pos2(c_cuentas.x + 30.0, c_cuentas.y - 28.0), true, Rect::from_center_size(c_cuentas, Vec2::splat(40.0)));
         }
 
         // Abajo: multimedia y perfil/ajustes.
@@ -1150,12 +1150,19 @@ fn dibujar_icono_cuentas(p: &egui::Painter, c: Pos2, color: Color32) {
 
 impl App {
     /// Menú de cuentas: lista, cambiar (reinicia la app), eliminar y "Añadir nueva cuenta".
-    fn menu_cuentas(&mut self, ctx: &egui::Context, ancla: Pos2) {
+    /// `abajo`: el menú cuelga hacia abajo desde `ancla` (si no, sube). `boton`: el botón que lo abre
+    /// (pulsarlo no cuenta como "clic fuera").
+    pub(crate) fn menu_cuentas(&mut self, ctx: &egui::Context, ancla: Pos2, abajo: bool, boton: Rect) {
         let id_menu = egui::Id::new("menu_cuentas");
         let cuentas = estado::listar_cuentas();
         let activa = estado::cuenta_activa();
         let alto = 70.0 + cuentas.len() as f32 * 62.0;
-        let pos = pos2(ancla.x, (ancla.y - alto + 30.0).max(8.0));
+        let pos = if abajo {
+            let max_y = ctx.content_rect().bottom() - alto - 8.0;
+            pos2(ancla.x, ancla.y.min(max_y).max(8.0))
+        } else {
+            pos2(ancla.x, (ancla.y - alto + 30.0).max(8.0))
+        };
         let mut cerrar = false;
         let mut cambiar: Option<u32> = None;
         let mut borrar: Option<u32> = None;
@@ -1195,8 +1202,8 @@ impl App {
                         } else {
                             format!("Cuenta {}", c.id)
                         };
-                        ui.painter().text(pos2(fila.left() + 58.0, fila.center().y - 9.0), Align2::LEFT_CENTER, titulo, fuente(15.0), TEXTO());
-                        ui.painter().text(pos2(fila.left() + 58.0, fila.center().y + 11.0), Align2::LEFT_CENTER, sub, fuente(12.5), GRIS());
+                        pintar_linea(ui, pos2(fila.left() + 58.0, fila.center().y - 19.0), &titulo, fuente(15.0), TEXTO(), 320.0 - 58.0 - 44.0);
+                        pintar_linea(ui, pos2(fila.left() + 58.0, fila.center().y + 2.0), &sub, fuente(12.5), GRIS(), 320.0 - 58.0 - 44.0);
                         // Papelera (solo cuentas que no están en uso y no son la principal).
                         let mut sobre_papelera = false;
                         if !es_activa && c.id > 1 {
@@ -1220,11 +1227,17 @@ impl App {
                     ui.painter().text(fila.center(), Align2::CENTER_CENTER, "+  Añadir nueva cuenta", negrita(14.5), TEXTO());
                     if resp.clicked() {
                         let id = estado::nueva_cuenta();
-                        cambiar = Some(id);
+                        // Si ya estás en la cuenta vacía (pantalla del QR), no hay nada que cambiar.
+                        if id != activa {
+                            cambiar = Some(id);
+                        } else {
+                            cerrar = true;
+                        }
                     }
                 });
         });
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || (ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer()) {
+        let en_boton = ctx.input(|i| i.pointer.interact_pos().is_some_and(|p| boton.contains(p)));
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || (ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer() && !en_boton) {
             cerrar = true;
         }
         if let Some(id) = borrar {

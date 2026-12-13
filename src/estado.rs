@@ -287,6 +287,9 @@ pub struct EstadoLlamada {
 pub struct Estado {
     /// Llamada en curso (ventana de llamada).
     pub llamada: Option<EstadoLlamada>,
+    /// Inicio de sesión con número: código de 8 letras para escribir en el teléfono
+    /// (`Some("")` = pidiéndolo).
+    pub codigo_vinculacion: Option<String>,
     pub fase: Fase,
     pub datos: Datos,
     pub abierto: Option<String>,
@@ -394,6 +397,56 @@ fn guardar_cuentas(v: &[CuentaInfo]) {
     }
 }
 
+/// Número de teléfono de un jid (sin @servidor ni :dispositivo), para comparar cuentas.
+fn numero_de(jid: &str) -> &str {
+    jid.split('@').next().unwrap_or("").split(':').next().unwrap_or("")
+}
+
+/// Si otra cuenta de este equipo ya es ese mismo número, devuelve su id (para no duplicarla).
+pub fn cuenta_duplicada(jid: &str) -> Option<u32> {
+    let n = numero_de(jid);
+    if n.is_empty() {
+        return None;
+    }
+    let activa = cuenta_activa();
+    listar_cuentas().into_iter().find(|c| c.id != activa && numero_de(&c.jid) == n).map(|c| c.id)
+}
+
+/// Al arrancar: borra cuentas marcadas para borrar (no se pueden borrar mientras están abiertas,
+/// sobre todo en Windows) y cuentas vacías que no están en uso (se añadieron y nunca se escaneó el QR).
+pub fn limpiar_cuentas() {
+    let activa = cuenta_activa();
+    let mut borrar: Vec<u32> = std::fs::read_to_string(dir_base().join("cuentas_borrar"))
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|t| t.parse().ok())
+        .collect();
+    let _ = std::fs::remove_file(dir_base().join("cuentas_borrar"));
+    for c in listar_cuentas() {
+        if c.id > 1 && c.id != activa && c.jid.is_empty() {
+            borrar.push(c.id);
+        }
+    }
+    borrar.retain(|&id| id > 1 && id != activa);
+    if borrar.is_empty() {
+        return;
+    }
+    for id in &borrar {
+        let _ = std::fs::remove_dir_all(dir_base().join("cuentas").join(id.to_string()));
+    }
+    let mut v = listar_cuentas();
+    v.retain(|c| !borrar.contains(&c.id));
+    guardar_cuentas(&v);
+}
+
+/// Marca una cuenta para borrarla en el próximo arranque.
+pub fn marcar_para_borrar(id: u32) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir_base().join("cuentas_borrar")) {
+        let _ = writeln!(f, "{id}");
+    }
+}
+
 /// Actualiza nombre y número de la cuenta activa (al conectar).
 pub fn registrar_cuenta(nombre: &str, jid: &str) {
     let mut v = listar_cuentas();
@@ -409,8 +462,12 @@ pub fn registrar_cuenta(nombre: &str, jid: &str) {
 }
 
 /// Crea una cuenta nueva (vacía, pedirá QR) y devuelve su número.
+/// Si ya hay una cuenta vacía (sin escanear), se reutiliza en vez de crear otra.
 pub fn nueva_cuenta() -> u32 {
     let mut v = listar_cuentas();
+    if let Some(c) = v.iter().find(|c| c.id > 1 && c.jid.is_empty()) {
+        return c.id;
+    }
     let id = v.iter().map(|c| c.id).max().unwrap_or(1) + 1;
     v.push(CuentaInfo { id, nombre: String::new(), jid: String::new() });
     guardar_cuentas(&v);
@@ -419,6 +476,11 @@ pub fn nueva_cuenta() -> u32 {
 
 /// Cambia a otra cuenta: la deja como activa y reinicia la app.
 pub fn cambiar_a_cuenta(id: u32) {
+    // Si se sale de una cuenta que nunca se vinculó (se dio "Añadir" por error), se descarta.
+    let activa = cuenta_activa();
+    if activa > 1 && listar_cuentas().iter().any(|c| c.id == activa && c.jid.is_empty()) {
+        marcar_para_borrar(activa);
+    }
     let _ = std::fs::write(dir_base().join("cuenta_activa"), id.to_string());
     if let Ok(exe) = std::env::current_exe() {
         let mut cmd = std::process::Command::new(exe);
@@ -492,6 +554,7 @@ impl Estado {
             avatares: HashMap::new(),
             aviso: None,
             llamada: None,
+            codigo_vinculacion: None,
             directorio: Vec::new(),
             historial_pedido: HashSet::new(),
             info_contactos: HashMap::new(),

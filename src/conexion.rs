@@ -17,6 +17,8 @@ use crate::llamadas;
 pub enum Comando {
     Enviar { chat: String, texto: String, cita: Option<Cita> },
     NuevoQr,
+    /// Iniciar sesión con número de teléfono: pide un código de vinculación (número con indicativo).
+    CodigoTelefono(String),
     /// Descargar y decodificar una imagen/sticker para mostrarla.
     CargarImagen { id: String, media: Media, clave: String, max: u32 },
     /// Descargar y decodificar una nota de voz.
@@ -223,6 +225,10 @@ async fn bucle(estado: Compartido, mut rx: mpsc::UnboundedReceiver<Comando>) {
             loop {
                 match rx.recv().await {
                     Some(Comando::NuevoQr) => break,
+                    Some(Comando::CodigoTelefono(n)) => {
+                        *TEL_PENDIENTE.lock().unwrap() = Some(n);
+                        break;
+                    }
                     Some(_) => {}
                     None => return,
                 }
@@ -313,12 +319,19 @@ fn extraer_cita(e: &estado::Estado, msg: &wa::Message, yo: &str) -> Option<Cita>
 
 fn manejar_evento(estado: &Compartido, ev: &Event, client: &Arc<Client>, sesion_cerrada: &AtomicBool, qr_agotado: &AtomicBool) {
     match ev {
-        Event::PairingQrCode(qr) => fase(estado, Fase::Qr(qr.code.clone())),
+        Event::PairingQrCode(qr) => {
+            fase(estado, Fase::Qr(qr.code.clone()));
+            // Se había pedido código por número mientras el QR estaba caducado: pedirlo ya.
+            if let Some(n) = TEL_PENDIENTE.lock().unwrap().take() {
+                pedir_codigo(client.clone(), estado.clone(), n);
+            }
+        }
         Event::PairingQrCodesExhausted(_) => qr_agotado.store(true, Ordering::SeqCst),
         Event::PairSuccess(_) => fase(estado, Fase::Conectando),
         Event::Connected(_) => {
             let mut e = estado.lock().unwrap();
             e.fase = Fase::Conectado;
+            e.codigo_vinculacion = None;
             if let Some(pn) = client.pn() {
                 e.datos.yo = pn.to_non_ad_string();
                 // Mi propio LID también soy yo (aparece como autor de citas y en grupos).
@@ -330,6 +343,24 @@ fn manejar_evento(estado: &Compartido, ev: &Event, client: &Arc<Client>, sesion_
             let nombre = client.push_name();
             if !nombre.is_empty() {
                 e.datos.mi_nombre = nombre;
+            }
+            // ¿Se volvió a vincular un número que ya está en otra cuenta de este equipo? Entonces esta
+            // copia sobra: se desvincula (para que no quede un dispositivo de más en el teléfono),
+            // se borra y se vuelve a la cuenta que ya existía.
+            if estado::cuenta_activa() > 1 {
+                if let Some(otra) = estado::cuenta_duplicada(&e.datos.yo) {
+                    log::warn!("cuenta duplicada: este número ya es la cuenta {otra}; se descarta la nueva");
+                    e.aviso = Some("Esa cuenta ya estaba añadida. Volviendo a ella…".into());
+                    drop(e);
+                    estado::redibujar();
+                    let c = client.clone();
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(std::time::Duration::from_secs(8), c.logout()).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                        estado::cambiar_a_cuenta(otra);
+                    });
+                    return;
+                }
             }
             // Lista de cuentas (selector de cuentas): nombre y número de esta.
             estado::registrar_cuenta(&e.datos.mi_nombre, &e.datos.yo);
@@ -1017,6 +1048,7 @@ fn atender(
     let client = client.clone();
     let estado = estado.clone();
     match cmd {
+        Comando::CodigoTelefono(numero) => pedir_codigo(client, estado, numero),
         Comando::Enviar { chat, texto, cita } => {
             tokio::spawn(async move { enviar(client, estado, chat, texto, cita).await });
         }
@@ -1710,6 +1742,47 @@ fn atender(
 }
 
 /// Ejecuta una tarea de red; si falla, muestra el error como aviso ("prefijo: error").
+/// Número pendiente de pedir código cuando la conexión vuelva (si el QR había caducado).
+static TEL_PENDIENTE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Inicio de sesión con número de teléfono: pide a WhatsApp un código de 8 letras que el usuario
+/// escribe en el teléfono (Dispositivos vinculados → Vincular con el número de teléfono).
+fn pedir_codigo(client: Arc<Client>, estado: Compartido, numero: String) {
+    let numero: String = numero.chars().filter(|c| c.is_ascii_digit()).collect();
+    estado.lock().unwrap().codigo_vinculacion = Some(String::new());
+    estado::redibujar();
+    tokio::spawn(async move {
+        let opciones = whatsapp_rust::pair_code::PairCodeOptions {
+            phone_number: numero.clone(),
+            show_push_notification: true,
+            ..Default::default()
+        };
+        // Si ya había un código pendiente (el usuario lo pide otra vez), se cancela el anterior.
+        let _ = client.cancel_pair_code().await;
+        match client.pair_with_code(opciones).await {
+            Ok(codigo) => {
+                log::info!("código de vinculación generado");
+                estado.lock().unwrap().codigo_vinculacion = Some(codigo);
+            }
+            Err(e) => {
+                log::warn!("código de vinculación para {numero}: {e:?}");
+                let texto = format!("{e}");
+                let motivo = if texto.contains("bad-request") || texto.contains("rate") {
+                    "WhatsApp rechazó la solicitud (puede ser por muchos intentos seguidos o un número mal escrito). Espera unos minutos y vuelve a intentar.".to_string()
+                } else if texto.to_lowercase().contains("not connected") {
+                    "Todavía no hay conexión con WhatsApp. Espera unos segundos e inténtalo de nuevo.".to_string()
+                } else {
+                    format!("No se pudo obtener el código: {texto}")
+                };
+                let mut e = estado.lock().unwrap();
+                e.codigo_vinculacion = None;
+                e.aviso = Some(motivo);
+            }
+        }
+        estado::redibujar();
+    });
+}
+
 fn lanzar<F>(estado: Compartido, prefijo: &'static str, tarea: F)
 where
     F: std::future::Future<Output = Result<(), String>> + Send + 'static,

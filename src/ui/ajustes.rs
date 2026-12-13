@@ -2711,7 +2711,7 @@ fn pant_estilo_chat(app: &mut App, ui: &mut Ui, ctx: &egui::Context, l: &mut Aju
         // "Estilos" + "Ver todos".
         let (f, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
         ui.painter().text(pos2(f.left() + 30.0, f.top() + 18.0), Align2::LEFT_CENTER, "Estilos", fuente(16.0), TEXTO());
-        ui.painter().text(pos2(f.left() + 30.0, f.top() + 40.0), Align2::LEFT_CENTER, "El color del chat y el fondo cambiarán.", fuente(13.5), GRIS());
+        pintar_linea(ui, pos2(f.left() + 30.0, f.top() + 32.0), "El color del chat y el fondo cambiarán.", fuente(13.5), GRIS(), f.width() - 30.0 - 132.0);
         let b = Rect::from_min_size(pos2(f.right() - 30.0 - 92.0, f.top() + 12.0), vec2(92.0, 32.0));
         if pildora(ui, b, "aj2-ver-todos", FONDO(), "Ver todos", negrita(13.5), VERDE(), Some(BORDE)).clicked() {
             ir(app, ctx, Pantalla::ChatsEstilos);
@@ -2967,7 +2967,8 @@ fn pant_notif_llamadas(app: &mut App, ui: &mut Ui, ctx: &egui::Context, l: &mut 
     cabecera_atras(app, ui, ctx, Pantalla::NotifLlamadas);
     desplazable(ui, Pantalla::NotifLlamadas, |ui| {
         let (f, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
-        ui.painter().text(pos2(f.left() + 30.0, f.center().y), Align2::LEFT_CENTER, "Muestra notificaciones para las llamadas entrantes", fuente(15.0), TEXTO());
+        let g = super::una_linea(ui, "Muestra notificaciones para las llamadas entrantes", fuente(15.0), TEXTO(), f.width() - 60.0);
+        ui.painter().galley(pos2(f.left() + 30.0, f.center().y - g.size().y / 2.0), g, TEXTO());
         let texto = if llamadas_activadas(l) {
             "Activadas".to_string()
         } else if l.llamadas_silencio_hasta == i64::MAX {
@@ -3412,7 +3413,8 @@ fn tarjeta_por_defecto(app: &mut App, ui: &mut Ui) {
         ("Invitar a un amigo", iconos::correo),
         ("Nueva llamada", iconos::videollamada),
     ];
-    let paso = 122.0;
+    // En ventanas angostas los botones se juntan para no salirse del panel.
+    let paso = ((ui.clip_rect().width() - 16.0) / 4.0).min(122.0);
     let x0 = cx - paso * 1.5;
     for (i, (t, ic)) in botones.iter().enumerate() {
         let centro = pos2(x0 + i as f32 * paso, yb);
@@ -3422,11 +3424,12 @@ fn tarjeta_por_defecto(app: &mut App, ui: &mut Ui) {
         let p = ui.painter();
         p.circle_filled(centro, 30.0, if resp.hovered() { aclarar(CAMPO()) } else { CAMPO() });
         ic(p, centro, 22.0, TEXTO());
-        p.text(centro + vec2(0.0, 48.0), Align2::CENTER_CENTER, *t, fuente(12.5), TEXTO());
+        let g = super::una_linea(ui, t, fuente(12.5), TEXTO(), paso - 6.0);
+        ui.painter().galley(centro + vec2(-g.size().x / 2.0, 48.0 - g.size().y / 2.0), g, TEXTO());
         if resp.clicked() {
             match i {
                 0 => app.seccion = Seccion::Chats,
-                3 => aviso(app, "Las llamadas no están disponibles en este cliente"),
+                3 => app.seccion = Seccion::Llamadas,
                 _ => aviso(app, "Esta función no está disponible en este cliente"),
             }
         }

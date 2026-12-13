@@ -23,8 +23,22 @@ fn icono() -> egui::IconData {
 }
 
 fn main() -> eframe::Result {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    // Registro: a la terminal y también a <datos>/registro.log (la app abierta desde el menú no tiene
+    // terminal; así se puede ver por qué falló una llamada, etc.). Las llamadas se registran con detalle.
+    let mut registro = env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("warn,whatsapp_rust::voip=info,wacore::voip_control=info,whatsapp=info"),
+    );
+    let ruta_log = estado::dir_base().join("registro.log");
+    // Si el registro creció mucho, se empieza de cero.
+    if std::fs::metadata(&ruta_log).map(|m| m.len() > 5_000_000).unwrap_or(false) {
+        let _ = std::fs::remove_file(&ruta_log);
+    }
+    if let Ok(archivo) = std::fs::OpenOptions::new().create(true).append(true).open(&ruta_log) {
+        registro.target(env_logger::Target::Pipe(Box::new(archivo)));
+    }
+    registro.format_timestamp_secs().init();
 
+    estado::limpiar_cuentas();
     let estado = estado::Estado::cargar();
     let tx = conexion::iniciar(estado.clone());
     // Control local para el servidor MCP (mcp/whatsapp_mcp.py).
@@ -59,11 +73,19 @@ fn main() -> eframe::Result {
         }
     }
 
+    // Para pruebas: WHATSAPP_TAMANO=900x600 abre la ventana con ese tamaño.
+    let tamano = std::env::var("WHATSAPP_TAMANO")
+        .ok()
+        .and_then(|t| {
+            let (w, h) = t.split_once('x')?;
+            Some([w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?])
+        })
+        .unwrap_or([1100.0, 750.0]);
     let opciones = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("WhatsApp")
             .with_app_id("whatsapp-rust")
-            .with_inner_size([1100.0, 750.0])
+            .with_inner_size(tamano)
             .with_min_inner_size([640.0, 420.0])
             .with_icon(icono()),
         ..Default::default()
