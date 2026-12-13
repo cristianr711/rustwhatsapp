@@ -47,14 +47,14 @@ impl Drop for Audio {
 fn abrir_audio() -> Result<(async_channel::Receiver<Vec<i16>>, async_channel::Sender<Vec<i16>>), String> {
     let caps = "audio/x-raw,format=S16LE,rate=16000,channels=1,layout=interleaved";
     // Micrófono → stdout.
-    let mut mic = Command::new("gst-launch-1.0")
+    let mut mic = crate::sistema::programa("gst-launch-1.0")
         .args(["-q", "autoaudiosrc", "!", "audioconvert", "!", "audioresample", "!", caps, "!", "fdsink", "fd=1", "sync=false"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("no se pudo abrir el micrófono (gst-launch-1.0): {e}"))?;
     // stdin → altavoz.
-    let mut parlante = Command::new("gst-launch-1.0")
+    let mut parlante = crate::sistema::programa("gst-launch-1.0")
         .args([
             "-q", "fdsrc", "fd=0", "!", "rawaudioparse", "use-sink-caps=false", "format=pcm", "pcm-format=s16le",
             "sample-rate=16000", "num-channels=1", "!", "audioconvert", "!", "audioresample", "!", "autoaudiosink", "sync=false",

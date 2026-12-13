@@ -448,13 +448,13 @@ pub fn miniatura_y_duracion(ruta: &std::path::Path, es_video: bool) -> (Vec<u8>,
     let fuente: Option<image::DynamicImage> = if es_video {
         // Primer cuadro con GStreamer y duración con gst-discoverer.
         let tmp = std::env::temp_dir().join(format!("wa-estado-{}.png", std::process::id()));
-        let _ = std::process::Command::new("gst-launch-1.0")
+        let _ = crate::sistema::programa("gst-launch-1.0")
             .args(["-q", "filesrc"])
             .arg(format!("location={}", ruta.display()))
             .args(["!", "decodebin", "!", "videoconvert", "!", "videoscale", "!", "video/x-raw,width=320,height=180", "!", "pngenc", "snapshot=true", "!", "filesink"])
             .arg(format!("location={}", tmp.display()))
             .status();
-        if let Ok(o) = std::process::Command::new("gst-discoverer-1.0").arg(ruta).output() {
+        if let Ok(o) = crate::sistema::programa("gst-discoverer-1.0").arg(ruta).output() {
             let t = String::from_utf8_lossy(&o.stdout);
             if let Some(d) = t.lines().find_map(|l| l.trim().strip_prefix("Duration: ")) {
                 let p: Vec<f64> = d.split(':').filter_map(|x| x.parse().ok()).collect();

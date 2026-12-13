@@ -57,7 +57,7 @@ thread_local! {
 
 fn lanzar(ruta: &Path) -> std::io::Result<Child> {
     let caps = format!("video/x-raw,format=RGBA,width={ANCHO},height={ALTO},pixel-aspect-ratio=1/1");
-    Command::new("gst-launch-1.0")
+    crate::sistema::programa("gst-launch-1.0")
         .arg("-q")
         .arg("filesrc")
         .arg(format!("location={}", ruta.display()))
@@ -155,7 +155,7 @@ pub fn miniatura(ruta: &Path) -> Option<PathBuf> {
     if destino.is_file() {
         return Some(destino);
     }
-    let ok = Command::new("gst-launch-1.0")
+    let ok = crate::sistema::programa("gst-launch-1.0")
         .arg("-q")
         .arg("filesrc")
         .arg(format!("location={}", ruta.display()))

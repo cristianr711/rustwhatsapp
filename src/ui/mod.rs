@@ -910,6 +910,7 @@ impl eframe::App for App {
         secciones::multimedia_modal(self, &ctx);
         secciones::visor_estado(self, &ctx);
         llamada::ventana(self, &ctx);
+        dialogo_estado_media(self, &ctx);
         archivos::selector(self, &ctx);
         self.dibujar_aviso(&ctx);
     }
@@ -1063,40 +1064,73 @@ impl App {
     }
 }
 
-/// "Fotos y videos" de Estados: abre el explorador de archivos del sistema (zenity), pide un pie
-/// opcional y publica el estado para mis contactos.
+/// Foto o video elegido para publicar como estado (falta el comentario, que se pide en la app).
+pub static ESTADO_PENDIENTE: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// "Fotos y videos" de Estados: abre el explorador de archivos del sistema y, al elegir, la app
+/// pide un comentario opcional (`dialogo_estado_media`) y publica el estado para mis contactos.
 pub fn elegir_estado_media(app: &mut App) {
-    let tx = app.tx.clone();
     let estado = app.estado.clone();
     std::thread::spawn(move || {
-        let salida = std::process::Command::new("zenity")
-            .args(["--file-selection", "--title=Elige una foto o un video para tu estado"])
-            .arg("--file-filter=Fotos y videos | *.jpg *.jpeg *.png *.webp *.mp4 *.mov *.m4v *.3gp *.JPG *.JPEG *.PNG *.MP4")
-            .stderr(std::process::Stdio::null())
-            .output();
-        let ruta = match salida {
-            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-            Ok(_) => return,
-            Err(_) => {
-                estado.lock().unwrap().aviso = Some("No se pudo abrir el explorador de archivos (falta zenity)".into());
+        let filtros: &[crate::sistema::Filtro] = &[("Fotos y videos", &["jpg", "jpeg", "png", "webp", "mp4", "mov", "m4v", "3gp"])];
+        match crate::sistema::elegir_archivo("Elige una foto o un video para tu estado", filtros, dirs::picture_dir().as_deref()) {
+            Ok(Some(r)) => {
+                *ESTADO_PENDIENTE.lock().unwrap() = Some(r);
                 estado::redibujar();
-                return;
             }
-        };
-        if ruta.is_empty() {
-            return;
+            Ok(None) => {}
+            Err(e) => {
+                estado.lock().unwrap().aviso = Some(e);
+                estado::redibujar();
+            }
         }
-        // Pie de foto opcional (Cancelar = sin pie).
-        let texto = std::process::Command::new("zenity")
-            .args(["--entry", "--title=Estado", "--text=Añade un comentario (opcional):"])
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-        let _ = tx.send(Comando::EstadoMedia { ruta: ruta.into(), texto });
     });
+}
+
+/// Diálogo "Añade un comentario" del estado con foto/video elegido.
+pub fn dialogo_estado_media(app: &mut App, ctx: &egui::Context) {
+    let Some(ruta) = ESTADO_PENDIENTE.lock().unwrap().clone() else { return };
+    let id = egui::Id::new("pie_estado_media");
+    let mut texto: String = ctx.data(|d| d.get_temp(id).unwrap_or_default());
+    let mut enviar = false;
+    let mut cerrar = false;
+    let pantalla = ctx.content_rect();
+    egui::Area::new(egui::Id::new("area_estado_media"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(pos2(pantalla.center().x - 210.0, pantalla.center().y - 90.0))
+        .show(ctx, |ui| {
+            egui::Frame::new().fill(FONDO_RIEL()).corner_radius(14).inner_margin(egui::Margin::same(18)).show(ui, |ui| {
+                ui.set_width(384.0);
+                ui.label(egui::RichText::new("Publicar estado").font(negrita(17.0)).color(TEXTO()));
+                ui.add_space(4.0);
+                let nombre = ruta.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                ui.label(egui::RichText::new(nombre).font(fuente(13.0)).color(GRIS()));
+                ui.add_space(8.0);
+                let r = ui.add(egui::TextEdit::singleline(&mut texto).hint_text("Añade un comentario (opcional)").desired_width(f32::INFINITY));
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    enviar = true;
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(egui::RichText::new("Publicar").color(SOBRE_ACENTO())).fill(VERDE()).corner_radius(18)).clicked() {
+                        enviar = true;
+                    }
+                    if ui.button("Cancelar").clicked() {
+                        cerrar = true;
+                    }
+                });
+            });
+        });
+    if enviar {
+        app.enviar(Comando::EstadoMedia { ruta, texto: texto.trim().to_string() });
+        cerrar = true;
+    }
+    if cerrar || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        *ESTADO_PENDIENTE.lock().unwrap() = None;
+        ctx.data_mut(|d| d.remove::<String>(id));
+    } else {
+        ctx.data_mut(|d| d.insert_temp(id, texto));
+    }
 }
 
 /// Icono del selector de cuentas: dos siluetas.

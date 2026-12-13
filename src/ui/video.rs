@@ -68,7 +68,7 @@ fn segundos_gst(s: &str) -> f32 {
 
 fn descubrir(ruta: &Path) -> InfoVideo {
     let mut info = InfoVideo::default();
-    let Ok(salida) = Command::new("gst-discoverer-1.0")
+    let Ok(salida) = crate::sistema::programa("gst-discoverer-1.0")
         .args(["-t", "8"])
         .arg(ruta)
         .env("LC_ALL", "C")
@@ -150,40 +150,104 @@ fn location(ruta: &Path) -> String {
     format!("location=\"{r}\"")
 }
 
+/// El sonido del video pasa por la app (rodio) en vez de salir directo de GStreamer: así el
+/// silencio y la pausa funcionan igual en Windows y macOS (sin `pactl` ni señales). En Linux se
+/// usa la salida directa (probada), salvo con la variable de pruebas WHATSAPP_AUDIO_TCP=1.
+fn audio_por_app() -> bool {
+    !cfg!(target_os = "linux") || std::env::var_os("WHATSAPP_AUDIO_TCP").is_some()
+}
+
+/// Recibe el sonido crudo (S16LE 44,1 kHz estéreo) que GStreamer manda por TCP y lo reproduce
+/// con rodio, aplicando silencio y pausa al instante.
+fn hilo_audio_app(escucha: std::net::TcpListener, c: Arc<Compartido>) {
+    use std::io::Read;
+    let _ = escucha.set_nonblocking(true);
+    let inicio = Instant::now();
+    let mut conexion = loop {
+        if c.parar.load(Ordering::SeqCst) || inicio.elapsed() > Duration::from_secs(15) {
+            return;
+        }
+        match escucha.accept() {
+            Ok((s, _)) => break s,
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let _ = conexion.set_nonblocking(false);
+    let Ok(dispositivo) = rodio::DeviceSinkBuilder::open_default_sink() else {
+        log::warn!("Video: no se pudo abrir la salida de sonido");
+        return;
+    };
+    let jugador = rodio::Player::connect_new(dispositivo.mixer());
+    let mut buf = vec![0u8; 4096 * 4];
+    loop {
+        if c.parar.load(Ordering::SeqCst) {
+            break;
+        }
+        if c.pausado.load(Ordering::SeqCst) {
+            jugador.pause();
+            std::thread::sleep(Duration::from_millis(30));
+            continue;
+        }
+        jugador.play();
+        jugador.set_volume(if c.silencio.load(Ordering::SeqCst) { 0.0 } else { 1.0 });
+        // No acumular más de ~0,4 s: así GStreamer va al ritmo del sonido.
+        if jugador.len() > 4 {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        let n = match conexion.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n - n % 4,
+        };
+        let muestras: Vec<f32> = buf[..n].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+        jugador.append(rodio::buffer::SamplesBuffer::new(
+            std::num::NonZero::new(2).unwrap(),
+            std::num::NonZero::new(44_100).unwrap(),
+            muestras,
+        ));
+    }
+    jugador.stop();
+}
+
 /// `volumen = None` → sin rama de audio (y el hilo marca el ritmo: `sync=false`).
-fn lanzar(ruta: &Path, ancho: usize, alto: usize, volumen: Option<f32>) -> std::io::Result<Child> {
+/// `puerto_audio = Some(p)` → el sonido va por TCP a la app (ver `audio_por_app`).
+fn lanzar(ruta: &Path, ancho: usize, alto: usize, volumen: Option<f32>, puerto_audio: Option<u16>) -> std::io::Result<Child> {
     let caps = format!("video/x-raw,format=RGBA,width={ancho},height={alto},pixel-aspect-ratio=1/1");
-    let mut c = Command::new("gst-launch-1.0");
+    let mut c = crate::sistema::programa("gst-launch-1.0");
     c.arg("-q").arg("filesrc").arg(location(ruta)).args(["!", "decodebin", "name=d"]);
     c.args(["d.", "!", "queue", "!", "videoconvert", "!", "videoflip", "method=automatic", "!"]);
     c.args(["videoscale", "!", "videoconvert", "!"]).arg(caps);
     c.args(["!", "fdsink", "fd=1"]).arg(if volumen.is_some() { "sync=true" } else { "sync=false" });
     if let Some(v) = volumen {
-        c.args(["d.", "!", "queue", "!", "audioconvert", "!", "audioresample", "!", "volume"]);
-        c.arg(format!("volume={v:.2}"));
-        c.args(["!", "autoaudiosink", "sync=true"]);
+        c.args(["d.", "!", "queue", "!", "audioconvert", "!", "audioresample", "!"]);
+        match puerto_audio {
+            Some(p) => {
+                c.arg("audio/x-raw,format=S16LE,rate=44100,channels=2,layout=interleaved");
+                c.args(["!", "tcpclientsink", "host=127.0.0.1"]).arg(format!("port={p}")).arg("sync=true");
+            }
+            None => {
+                c.arg("volume").arg(format!("volume={v:.2}"));
+                c.args(["!", "autoaudiosink", "sync=true"]);
+            }
+        }
     }
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
 }
 
 /// Envía una señal (`STOP`, `CONT`) al proceso.
 fn senal(pid: u32, nombre: &str) {
-    if pid == 0 {
+    // Con el sonido por la app, la pausa la hace el hilo de audio (no hace falta congelar).
+    if pid == 0 || audio_por_app() {
         return;
     }
-    let _ = Command::new("kill")
-        .arg(format!("-{nombre}"))
-        .arg(pid.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    crate::sistema::pausar_proceso(pid, nombre == "STOP");
 }
 
 /// Silencia (o no) la entrada de sonido de PulseAudio/PipeWire creada por el proceso `pid`.
 /// Se hace en un hilo (pactl tarda unos milisegundos) y se reintenta por si la entrada aún no existe.
 fn silenciar_proceso(pid: u32, mudo: bool) {
-    if pid == 0 {
+    // Con el sonido por la app el volumen se aplica allí; pactl solo existe en Linux.
+    if pid == 0 || audio_por_app() {
         return;
     }
     std::thread::spawn(move || {
@@ -420,7 +484,16 @@ fn hilo_lector(c: Arc<Compartido>, ruta: PathBuf, ancho: u32, alto: u32, con_aud
     let mut fallos = 0;
     while !c.parar.load(Ordering::SeqCst) {
         let volumen = usar_audio.then(|| if c.silencio.load(Ordering::SeqCst) { 0.0 } else { 1.0 });
-        let mut hijo = match lanzar(&ruta, w, h, volumen) {
+        // Sonido por la app (Windows/macOS): se abre el puerto antes de lanzar GStreamer.
+        let mut puerto = None;
+        if usar_audio && audio_por_app() {
+            if let Ok(l) = std::net::TcpListener::bind("127.0.0.1:0") {
+                puerto = l.local_addr().ok().map(|a| a.port());
+                let c2 = c.clone();
+                std::thread::spawn(move || hilo_audio_app(l, c2));
+            }
+        }
+        let mut hijo = match lanzar(&ruta, w, h, volumen, puerto) {
             Ok(proceso) => proceso,
             Err(e) => {
                 log::warn!("Video: no se pudo lanzar gst-launch-1.0: {e}");
@@ -451,7 +524,7 @@ fn hilo_lector(c: Arc<Compartido>, ruta: PathBuf, ancho: u32, alto: u32, con_aud
                 break;
             }
             // Sin audio la pausa es no leer (GStreamer se bloquea al llenarse la tubería).
-            if !usar_audio && c.pausado.load(Ordering::SeqCst) {
+            if (!usar_audio || audio_por_app()) && c.pausado.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(30));
                 siguiente = Instant::now();
                 continue;

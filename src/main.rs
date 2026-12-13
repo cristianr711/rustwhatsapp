@@ -11,6 +11,7 @@ mod ui;
 mod media;
 mod ipc;
 mod llamadas;
+mod sistema;
 
 fn icono() -> egui::IconData {
     const N: u32 = 64;

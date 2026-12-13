@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>WhatsApp</string>
+  <key>CFBundleDisplayName</key><string>WhatsApp</string>
+  <key>CFBundleIdentifier</key><string>com.cristianr711.whatsapp-rust</string>
+  <key>CFBundleExecutable</key><string>whatsapp</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>WhatsApp usa el micrófono para las llamadas y notas de voz.</string>
+  <key>NSCameraUsageDescription</key><string>WhatsApp usa la cámara para las videollamadas.</string>
+</dict>
+</plist>

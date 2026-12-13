@@ -1133,7 +1133,7 @@ fn ejecutar(mut c: Command, limite: Duration) -> Result<bool, String> {
 
 /// Número de páginas de un PDF (`pdfinfo`).
 fn paginas_pdf(pdf: &Path) -> usize {
-    Command::new("pdfinfo")
+    crate::sistema::programa("pdfinfo")
         .arg(pdf)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -1213,7 +1213,7 @@ fn convertir(id: String, md: Media, origen: PathBuf, c: Compartida) {
         }
         let perfil = estado::dir_cache("libreoffice-perfil");
         let url = format!("file://{}", perfil.display().to_string().replace(' ', "%20"));
-        let mut cmd = Command::new("soffice");
+        let mut cmd = crate::sistema::programa("soffice");
         cmd.arg(format!("-env:UserInstallation={url}"))
             .args(["--headless", "--norestore", "--convert-to", "pdf", "--outdir"])
             .arg(&carpeta)
@@ -1253,7 +1253,7 @@ fn convertir(id: String, md: Media, origen: PathBuf, c: Compartida) {
         tandas.push((0, 0));
     }
     for (a, b) in tandas {
-        let mut cmd = Command::new("pdftoppm");
+        let mut cmd = crate::sistema::programa("pdftoppm");
         cmd.args(["-r", "110", "-png"]);
         if a > 0 {
             cmd.arg("-f").arg(a.to_string()).arg("-l").arg(b.to_string());

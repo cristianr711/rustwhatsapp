@@ -1884,34 +1884,22 @@ static SELECCION_SISTEMA: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::
 
 /// Abre el explorador de archivos del sistema para elegir una imagen. `false` si no se pudo.
 fn abrir_selector_sistema(inicio: Option<PathBuf>) -> bool {
-    let mut cmd = std::process::Command::new("zenity");
-    cmd.arg("--file-selection")
-        .arg("--title=Elegir imagen de fondo")
-        .arg("--file-filter=Imágenes y fondos animados | *.jpg *.jpeg *.png *.webp *.avif *.heic *.gif *.bmp *.mp4 *.webm *.mkv *.mov *.m4v *.JPG *.JPEG *.PNG *.WEBP *.AVIF *.HEIC *.GIF *.MP4")
-        .arg("--file-filter=Imágenes | *.jpg *.jpeg *.png *.webp *.avif *.heic *.bmp")
-        .arg("--file-filter=Fondos animados (video o GIF) | *.mp4 *.webm *.mkv *.mov *.m4v *.gif *.MP4 *.GIF")
-        .arg("--file-filter=Todos los archivos | *");
-    if let Some(d) = inicio {
-        cmd.arg(format!("--filename={}/", d.display()));
-    }
-    match cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn() {
-        Ok(hijo) => {
-            std::thread::spawn(move || {
-                if let Ok(salida) = hijo.wait_with_output() {
-                    let texto = String::from_utf8_lossy(&salida.stdout).trim().to_string();
-                    if salida.status.success() && !texto.is_empty() {
-                        let ruta = convertir_si_hace_falta(PathBuf::from(texto));
-                        if let Ok(mut s) = SELECCION_SISTEMA.lock() {
-                            *s = Some(ruta);
-                        }
-                        crate::estado::redibujar();
-                    }
-                }
-            });
-            true
+    // Diálogo nativo del sistema (zenity en Linux, el de Windows/macOS con rfd) en un hilo.
+    std::thread::spawn(move || {
+        let filtros: &[crate::sistema::Filtro] = &[
+            ("Imágenes y fondos animados", &["jpg", "jpeg", "png", "webp", "avif", "heic", "gif", "bmp", "mp4", "webm", "mkv", "mov", "m4v"]),
+            ("Imágenes", &["jpg", "jpeg", "png", "webp", "avif", "heic", "bmp"]),
+            ("Fondos animados (video o GIF)", &["mp4", "webm", "mkv", "mov", "m4v", "gif"]),
+        ];
+        if let Ok(Some(r)) = crate::sistema::elegir_archivo("Elegir imagen de fondo", filtros, inicio.as_deref()) {
+            let ruta = convertir_si_hace_falta(r);
+            if let Ok(mut s) = SELECCION_SISTEMA.lock() {
+                *s = Some(ruta);
+            }
+            crate::estado::redibujar();
         }
-        Err(_) => false,
-    }
+    });
+    true
 }
 
 /// AVIF/HEIC (u otro formato que no lee `image`): se convierte a PNG en la caché con
@@ -1925,7 +1913,7 @@ fn convertir_si_hace_falta(ruta: PathBuf) -> PathBuf {
     let nombre = ruta.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "fondo".into());
     let destino = dir.join(format!("{nombre}.png"));
     let script = "import sys, gi\ngi.require_version('GdkPixbuf', '2.0')\nfrom gi.repository import GdkPixbuf\nGdkPixbuf.Pixbuf.new_from_file(sys.argv[1]).savev(sys.argv[2], 'png', [], [])\n";
-    let ok = std::process::Command::new("python3")
+    let ok = cfg!(target_os = "linux") && std::process::Command::new("python3")
         .arg("-c")
         .arg(script)
         .arg(&ruta)

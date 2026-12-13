@@ -8,8 +8,59 @@
 //! JSON por línea: `{"ok": true, "resultado": ...}` o `{"ok": false, "error": "..."}`.
 
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
+
+/// Puerto local del control en Windows (no hay sockets Unix): solo escucha en 127.0.0.1 y cada
+/// petición debe traer el `token` guardado en `<datos>/control.token` (legible solo por el usuario).
+#[cfg(windows)]
+pub const PUERTO_WINDOWS: u16 = 47_777;
+
+/// Conexión de un cliente (socket Unix o TCP local).
+trait Flujo: std::io::Read + std::io::Write + Send + Sized + 'static {
+    fn clonar(&self) -> std::io::Result<Self>;
+    fn tiempo_lectura(&self, d: Option<Duration>);
+}
+#[cfg(unix)]
+impl Flujo for UnixStream {
+    fn clonar(&self) -> std::io::Result<Self> {
+        self.try_clone()
+    }
+    fn tiempo_lectura(&self, d: Option<Duration>) {
+        let _ = self.set_read_timeout(d);
+    }
+}
+impl Flujo for std::net::TcpStream {
+    fn clonar(&self) -> std::io::Result<Self> {
+        self.try_clone()
+    }
+    fn tiempo_lectura(&self, d: Option<Duration>) {
+        let _ = self.set_read_timeout(d);
+    }
+}
+
+/// Token del control por TCP (Windows). `None` en Linux/macOS (el socket ya es privado).
+fn token_esperado() -> Option<&'static str> {
+    #[cfg(windows)]
+    {
+        static T: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        return Some(T.get_or_init(|| {
+            use std::hash::{BuildHasher, Hasher};
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+            h.write_u32(std::process::id());
+            let mut h2 = std::collections::hash_map::RandomState::new().build_hasher();
+            h2.write_u64(h.finish());
+            let t = format!("{:016x}{:016x}", h.finish(), h2.finish());
+            let _ = std::fs::write(crate::estado::dir_base().join("control.token"), &t);
+            t
+        }));
+    }
+    #[allow(unreachable_code)]
+    None
+}
 use std::path::PathBuf;
 use std::sync::MutexGuard;
 use std::time::Duration;
@@ -51,6 +102,20 @@ pub fn iniciar(estado: Compartido, tx: UnboundedSender<Comando>) {
     }
 }
 
+#[cfg(windows)]
+fn servir(_ruta: &PathBuf, estado: Compartido, tx: UnboundedSender<Comando>) -> std::io::Result<()> {
+    let _ = token_esperado();
+    let oyente = std::net::TcpListener::bind(("127.0.0.1", PUERTO_WINDOWS))?;
+    log::info!("Control local escuchando en 127.0.0.1:{PUERTO_WINDOWS}");
+    for conexion in oyente.incoming() {
+        let Ok(flujo) = conexion else { continue };
+        let (e, t) = (estado.clone(), tx.clone());
+        let _ = std::thread::Builder::new().name("ipc-cliente".into()).spawn(move || atender_cliente(flujo, e, t));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn servir(ruta: &PathBuf, estado: Compartido, tx: UnboundedSender<Comando>) -> std::io::Result<()> {
     if let Some(dir) = ruta.parent() {
         if ruta.to_string_lossy().contains("/whatsapp-rust/") {
@@ -77,9 +142,9 @@ fn servir(ruta: &PathBuf, estado: Compartido, tx: UnboundedSender<Comando>) -> s
     Ok(())
 }
 
-fn atender_cliente(flujo: UnixStream, estado: Compartido, tx: UnboundedSender<Comando>) {
-    let _ = flujo.set_read_timeout(Some(Duration::from_secs(300)));
-    let Ok(mut escritor) = flujo.try_clone() else { return };
+fn atender_cliente<F: Flujo>(flujo: F, estado: Compartido, tx: UnboundedSender<Comando>) {
+    flujo.tiempo_lectura(Some(Duration::from_secs(300)));
+    let Ok(mut escritor) = flujo.clonar() else { return };
     let mut lector = BufReader::new(flujo);
     loop {
         let mut linea = String::new();
@@ -94,6 +159,11 @@ fn atender_cliente(flujo: UnixStream, estado: Compartido, tx: UnboundedSender<Co
             Ok(peticion) => {
                 let metodo = peticion.get("metodo").and_then(Value::as_str).unwrap_or("").to_string();
                 let params = peticion.get("params").cloned().unwrap_or_else(|| json!({}));
+                let token_ok = token_esperado().is_none_or(|t| peticion.get("token").and_then(Value::as_str) == Some(t));
+                if !token_ok {
+                    let _ = escritor.write_all(b"{\"ok\":false,\"error\":\"token incorrecto\"}\n");
+                    return;
+                }
                 match despachar(&metodo, &params, &estado, &tx) {
                     Ok(r) => json!({"ok": true, "resultado": r}),
                     Err(e) => json!({"ok": false, "error": e}),

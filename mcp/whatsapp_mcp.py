@@ -42,15 +42,29 @@ class ErrorApp(Exception):
 
 def llamar_app(metodo, params):
     """Abre el socket, manda una petición y devuelve el 'resultado' (o lanza ErrorApp)."""
-    ruta = os.environ.get("WHATSAPP_RUST_SOCKET") or ruta_socket()
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    cuerpo = {"metodo": metodo, "params": params}
+    if os.name == "nt":
+        # Windows: no hay sockets Unix; la app escucha en 127.0.0.1:47777 y pide un token.
+        ruta = "127.0.0.1:47777"
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        destino = ("127.0.0.1", 47777)
+        token = os.path.join(os.environ.get("APPDATA", ""), "whatsapp-rust-nativo", "control.token")
+        try:
+            with open(token, encoding="utf-8") as f:
+                cuerpo["token"] = f.read().strip()
+        except OSError:
+            pass
+    else:
+        ruta = os.environ.get("WHATSAPP_RUST_SOCKET") or ruta_socket()
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        destino = ruta
     s.settimeout(TIEMPO_ESPERA)
     try:
         try:
-            s.connect(ruta)
+            s.connect(destino)
         except (FileNotFoundError, ConnectionRefusedError):
-            raise ErrorApp("Abre WhatsApp (whatsapp-rust) primero: no encontré su socket de control en %s" % ruta)
-        peticion = json.dumps({"metodo": metodo, "params": params}, ensure_ascii=False) + "\n"
+            raise ErrorApp("Abre WhatsApp (whatsapp-rust) primero: no encontré su control en %s" % ruta)
+        peticion = json.dumps(cuerpo, ensure_ascii=False) + "\n"
         s.sendall(peticion.encode("utf-8"))
         datos = b""
         while not datos.endswith(b"\n"):

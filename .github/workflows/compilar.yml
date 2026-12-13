@@ -1,0 +1,93 @@
+# Compila la app para Linux, Windows y macOS en cada subida a main.
+# Al crear una etiqueta "v*" (por ejemplo v1.0.0) publica además un Release con los tres paquetes.
+name: Compilar
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  compilar:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            nombre: linux-x86_64
+          - os: windows-latest
+            nombre: windows-x86_64
+          - os: macos-latest
+            nombre: macos-arm64
+          - os: macos-13
+            nombre: macos-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust estable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Caché de compilación
+        uses: Swatinem/rust-cache@v2
+
+      - name: Dependencias de Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libxkbcommon-dev libgl1-mesa-dev libwayland-dev pkg-config
+
+      - name: Compilar
+        run: cargo build --release
+
+      - name: Empaquetar (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist/whatsapp-rust
+          cp target/release/whatsapp dist/whatsapp-rust/whatsapp-rust
+          cp -r assets mcp README.md dist/whatsapp-rust/
+          cp empaquetado/INSTALAR.md dist/whatsapp-rust/
+          tar -C dist -czf whatsapp-rust-${{ matrix.nombre }}.tar.gz whatsapp-rust
+
+      - name: Empaquetar (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/whatsapp-rust | Out-Null
+          Copy-Item target/release/whatsapp.exe dist/whatsapp-rust/WhatsApp.exe
+          Copy-Item -Recurse assets, mcp dist/whatsapp-rust/
+          Copy-Item README.md, empaquetado/INSTALAR.md dist/whatsapp-rust/
+          Compress-Archive -Path dist/whatsapp-rust -DestinationPath whatsapp-rust-${{ matrix.nombre }}.zip
+
+      - name: Empaquetar (macOS, .app)
+        if: runner.os == 'macOS'
+        run: |
+          APP=dist/WhatsApp.app
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp target/release/whatsapp "$APP/Contents/MacOS/whatsapp"
+          cp empaquetado/macos/Info.plist "$APP/Contents/Info.plist"
+          cp assets/whatsapp.png "$APP/Contents/Resources/"
+          cp -r mcp "$APP/Contents/Resources/"
+          cp README.md empaquetado/INSTALAR.md dist/
+          cd dist && zip -qry ../whatsapp-rust-${{ matrix.nombre }}.zip WhatsApp.app README.md INSTALAR.md
+
+      - name: Subir paquete
+        uses: actions/upload-artifact@v4
+        with:
+          name: whatsapp-rust-${{ matrix.nombre }}
+          path: |
+            whatsapp-rust-*.zip
+            whatsapp-rust-*.tar.gz
+
+      - name: Publicar Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            whatsapp-rust-*.zip
+            whatsapp-rust-*.tar.gz
