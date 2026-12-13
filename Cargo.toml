@@ -9,6 +9,9 @@ name = "whatsapp"
 path = "src/main.rs"
 
 [dependencies]
+# Llamadas: rcgen 0.14.11+ genera la clave DTLS en P-384 y rtc-dtls 0.21 solo acepta P-256
+# ("dtls self-signed cert: Unsupported key_pair" → la llamada se corta al instante). Fijado a 0.14.10.
+rcgen = { version = "=0.14.10", default-features = false }
 whatsapp-rust = { version = "0.8", features = ["voip-mlow", "voip-relay-native"] }
 async-channel = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
