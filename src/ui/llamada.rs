@@ -160,7 +160,8 @@ fn textura(ctx: &egui::Context, clave: &str, cuadro: &crate::videollamada::Cuadr
     }
 }
 
-/// Pinta una textura ajustada dentro de `zona` (sin deformar), girada `cuartos` cuartos de vuelta.
+/// Pinta una textura ajustada dentro de `zona` (sin deformar), girada `cuartos` cuartos de vuelta
+/// (en sentido contrario al reloj).
 fn pintar_video(ui: &mut egui::Ui, zona: Rect, tex: &egui::TextureHandle, w: usize, h: usize, cuartos: u8, redondeo: u8) {
     let girada = cuartos % 2 == 1;
     let (vw, vh) = if girada { (h as f32, w as f32) } else { (w as f32, h as f32) };
@@ -171,7 +172,9 @@ fn pintar_video(ui: &mut egui::Ui, zona: Rect, tex: &egui::TextureHandle, w: usi
     let rect = Rect::from_center_size(zona.center(), vec2(iw, ih));
     let mut img = egui::Image::new(tex).fit_to_exact_size(vec2(iw, ih)).corner_radius(redondeo);
     if cuartos != 0 {
-        img = img.rotate(cuartos as f32 * std::f32::consts::FRAC_PI_2, Vec2::splat(0.5));
+        // La orientación de WhatsApp va en sentido contrario al reloj (probado con un teléfono real:
+        // orientación 1 = girar 90° a la izquierda).
+        img = img.rotate(-(cuartos as f32) * std::f32::consts::FRAC_PI_2, Vec2::splat(0.5));
     }
     ui.put(rect, img);
 }
