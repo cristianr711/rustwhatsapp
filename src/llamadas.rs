@@ -1,6 +1,7 @@
 //! Llamadas de voz de WhatsApp (feature `voip` de whatsapp-rust).
 //!
-//! - Audio: la librería pide PCM de 16 kHz, mono, i16, en bloques (20 ms = 320 muestras).
+//! - Audio: la librería pide PCM de 16 kHz, mono, i16, en bloques de EXACTAMENTE 60 ms (960 muestras);
+//!   un bloque de otro tamaño lo descarta sin avisar (y al otro lado sale "Reconectando…").
 //!   Micrófono y altavoz se manejan con procesos `gst-launch-1.0` (PulseAudio/PipeWire del sistema):
 //!   `autoaudiosrc → S16LE 16 kHz mono → stdout` y `stdin → S16LE 16 kHz mono → autoaudiosink`.
 //! - Estado para la interfaz: `Estado::llamada` (quién, entrante/saliente, fase, inicio, silencio).
@@ -20,8 +21,8 @@ use whatsapp_rust::wacore::types::call::{CallAction, IncomingCall};
 
 use crate::estado::{self, Compartido, EstadoLlamada};
 
-/// Muestras por bloque (20 ms a 16 kHz).
-const BLOQUE: usize = 320;
+/// Muestras por bloque del micrófono: 60 ms a 16 kHz (MIC_FRAME_SAMPLES de wacore).
+const BLOQUE: usize = 960;
 
 /// Llamada entrante que suena (para contestar o rechazar).
 static ENTRANTE: Mutex<Option<IncomingCall>> = Mutex::new(None);
@@ -64,7 +65,7 @@ fn abrir_audio() -> Result<(async_channel::Receiver<Vec<i16>>, async_channel::Se
         .spawn()
         .map_err(|e| format!("no se pudo abrir el altavoz (gst-launch-1.0): {e}"))?;
 
-    let (tx_mic, rx_mic) = async_channel::bounded::<Vec<i16>>(50);
+    let (tx_mic, rx_mic) = async_channel::bounded::<Vec<i16>>(8);
     let (tx_parlante, rx_parlante) = async_channel::bounded::<Vec<i16>>(50);
 
     if let Some(mut salida) = mic.stdout.take() {
