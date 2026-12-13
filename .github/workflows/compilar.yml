@@ -24,14 +24,18 @@ jobs:
             nombre: windows-x86_64
           - os: macos-latest
             nombre: macos-arm64
-          - os: macos-13
+          # Mac Intel: se compila desde una Mac Apple Silicon (ya casi no hay máquinas Intel en GitHub).
+          - os: macos-latest
             nombre: macos-x86_64
+            destino: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Rust estable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.destino }}
 
       - name: Caché de compilación
         uses: Swatinem/rust-cache@v2
@@ -43,7 +47,15 @@ jobs:
           sudo apt-get install -y libasound2-dev libxkbcommon-dev libgl1-mesa-dev libwayland-dev pkg-config
 
       - name: Compilar
-        run: cargo build --release
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.destino }}" ]; then
+            cargo build --release --target "${{ matrix.destino }}"
+            mkdir -p target/release
+            cp "target/${{ matrix.destino }}/release/whatsapp" target/release/whatsapp
+          else
+            cargo build --release
+          fi
 
       - name: Empaquetar (Linux)
         if: runner.os == 'Linux'
