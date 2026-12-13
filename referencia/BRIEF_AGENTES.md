@@ -1,6 +1,6 @@
 # Brief común para agentes — WhatsApp nativo en Rust
 
-Proyecto: "/home/cristian/Escritorio/whatsapp en rust" (Rust 2024, eframe/egui 0.38, whatsapp-rust 0.8).
+Proyecto: la carpeta del repositorio (Rust 2024, eframe/egui 0.38, whatsapp-rust 0.8).
 Objetivo del usuario: que el cliente tenga ABSOLUTAMENTE TODAS las pantallas, opciones y ajustes de
 WhatsApp Web, con el mismo aspecto (tema oscuro 2025). Fuente de verdad: `INVENTARIO_WHATSAPP_WEB.md`
 (textos exactos en español). Capturas de referencia: /tmp/claude-1000/-home-cristian-Escritorio-whatsapp-en-rust/4d865f9f-69a8-4874-be3d-f3c97bfa1f4c/images/*.png

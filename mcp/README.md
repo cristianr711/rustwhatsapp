@@ -14,7 +14,7 @@ Claude Code ──stdio/MCP──> mcp/whatsapp_mcp.py ──socket Unix──> 
 ## Registrar en Claude Code
 
 ```bash
-claude mcp add whatsapp -- python3 "/home/cristian/Escritorio/whatsapp en rust/mcp/whatsapp_mcp.py"
+claude mcp add whatsapp -- python3 "/ruta/a/rustwhatsapp/mcp/whatsapp_mcp.py"
 ```
 
 Comprobar: `claude mcp list` (o `/mcp` dentro de Claude Code).
@@ -49,7 +49,7 @@ echo '{"metodo":"leer_mensajes","params":{"chat":"Mamá","limite":10}}' | socat 
 El servidor MCP por stdio:
 
 ```bash
-cd "/home/cristian/Escritorio/whatsapp en rust/mcp"
+cd /ruta/a/rustwhatsapp/mcp
 printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"prueba","version":"1"}}}' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
