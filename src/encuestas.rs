@@ -377,7 +377,8 @@ pub async fn reintentar(client: &Arc<Client>, estado: &Compartido, chat: &str, i
 /// Crea y envía una encuesta. Devuelve el id del mensaje y la `Encuesta` (con su secreto).
 pub async fn crear(client: &Arc<Client>, chat: &str, pregunta: &str, opciones: &[String], multiple: bool) -> Result<(String, Encuesta), String> {
     let jid: Jid = chat.parse().map_err(|_| "chat inválido".to_string())?;
-    let n = if multiple { 0 } else { 1 };
+    // Varias respuestas = poder marcar todas las opciones (la librería no acepta 0).
+    let n = if multiple { opciones.len() as u32 } else { 1 };
     let creada = client
         .polls()
         .create(jid, pregunta, opciones, n)

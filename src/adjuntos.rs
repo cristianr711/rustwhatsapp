@@ -225,9 +225,14 @@ pub async fn crear_evento(
         .start_time(inicio)
         .maybe_end_time(fin)
         .maybe_location(lugar)
+        // Campos que WhatsApp Web siempre manda (algunos teléfonos descartan el evento si faltan).
+        .extra_guests_allowed(false)
+        .is_scheduled_call(false)
         .build();
     let creado = client.events().create(jid, params).await.map_err(|e| format!("No se pudo crear el evento: {e}"))?;
-    Ok(creado.send_result().message_id.to_string())
+    let id = creado.send_result().message_id.to_string();
+    log::info!("evento enviado: id={id} chat={chat}");
+    Ok(id)
 }
 
 /// Nota de voz grabada con el micrófono (`grabadora.rs`): AudioMessage con `ptt = true`,
