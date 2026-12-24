@@ -3,8 +3,9 @@
 # parche parches/whatsapp-rust-0.8.0.patch aplicado. Cargo.toml la usa con [patch.crates-io].
 # Hay que correrlo una vez antes de `cargo build` (install.sh y GitHub Actions lo hacen solos).
 #
-# El parche: la librería recibe el ajuste de chats restringidos del teléfono (código secreto
+# El parche: (1) la librería recibe el ajuste de chats restringidos del teléfono (código secreto
 # transformado con PBKDF2) y lo descartaba; ahora lo deja en whatsapp_rust::CHAT_LOCK_SETTINGS.
+# (2) Al crear un evento manda también `isCanceled: false`, como WhatsApp Web.
 set -euo pipefail
 cd "$(dirname "$0")"
 VERSION=0.8.0

@@ -61,6 +61,11 @@ jobs:
             cargo build --release
           fi
 
+      # Las mismas pruebas valen para los tres sistemas; con una vez basta.
+      - name: Pruebas
+        if: runner.os == 'Linux'
+        run: cargo test --release
+
       - name: Empaquetar (Linux)
         if: runner.os == 'Linux'
         run: |

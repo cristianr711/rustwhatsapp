@@ -22,6 +22,7 @@ use egui::{
 };
 
 use super::conversacion as conv;
+use super::capas;
 use super::video;
 use super::{App, CAMPO, DIVISOR, FONDO, FONDO_RIEL, GRIS, GRIS_ICONO, HOVER, TEXTO, VERDE, fuente, iconos, info_chat, negrita, una_linea};
 use crate::conexion::Comando;
@@ -373,7 +374,9 @@ fn aplicar_boton(app: &mut App, ctx: &egui::Context, d: &Datos, id: &str, md: &M
             false
         }
         Boton::Fijar => {
-            conv::avisar(app, "Fijar mensajes no está disponible en este cliente");
+            if let Some(m) = &d.mensaje {
+                super::grupos::fijar(&d.chat, m);
+            }
             false
         }
         // El zoom lo aplica cada visor (límites distintos).
@@ -457,15 +460,13 @@ fn pedir_descarga(app: &App, id: &str, md: &Media, prefijo: &str) -> bool {
     true
 }
 
-/// Nombre con el que se guarda en Descargas.
-fn nombre_archivo(id: &str, md: &Media, origen: &Path) -> String {
-    let limpio = |s: &str| -> String {
-        s.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0') { '_' } else { c }).collect()
-    };
+/// Nombre con el que se guarda en Descargas (`descargas` quita lo que no valga como nombre de archivo).
+fn nombre_archivo(id: &str, md: &Media) -> String {
     if !md.nombre.trim().is_empty() {
-        return limpio(md.nombre.trim());
+        return md.nombre.trim().to_string();
     }
-    let ext = origen.extension().and_then(|x| x.to_str()).unwrap_or("bin");
+    let ruta = crate::media::ruta_cache(id, md);
+    let ext = ruta.extension().and_then(|x| x.to_str()).unwrap_or("bin");
     let corto: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).take(10).collect();
     match md.tipo {
         TipoMedia::Imagen => format!("WhatsApp Imagen {corto}.{ext}"),
@@ -475,42 +476,20 @@ fn nombre_archivo(id: &str, md: &Media, origen: &Path) -> String {
     }
 }
 
-/// Ruta que no pise un archivo existente ("nombre (1).ext").
-fn ruta_libre(dir: &Path, nombre: &str) -> PathBuf {
-    let r = dir.join(nombre);
-    if !r.exists() {
-        return r;
-    }
-    let (base, ext) = match nombre.rsplit_once('.') {
-        Some((b, e)) if !b.is_empty() => (b.to_string(), format!(".{e}")),
-        _ => (nombre.to_string(), String::new()),
-    };
-    for k in 1..1000 {
-        let r = dir.join(format!("{base} ({k}){ext}"));
-        if !r.exists() {
-            return r;
-        }
-    }
-    dir.join(nombre)
-}
-
-/// Copia el archivo de la caché a ~/Descargas y avisa la ruta (lo baja antes si hace falta).
+/// Botón "Descargar": deja una copia en ~/Descargas (la baja antes si hace falta) y avisa dónde.
 fn descargar(app: &App, id: &str, md: &Media) {
-    let origen = crate::media::ruta_cache(id, md);
-    if !origen.exists() {
-        if pedir_descarga(app, id, md, "dl") {
-            conv::avisar(app, "Descargando el archivo… vuelve a pulsar Descargar en unos segundos.");
-        } else {
+    if !crate::media::ruta_cache(id, md).exists() {
+        let mut e = app.estado.lock().unwrap();
+        if e.fase != Fase::Conectado {
+            drop(e);
             conv::avisar(app, "No se puede descargar: no hay conexión.");
+            return;
         }
-        return;
+        e.descargando.insert(id.to_string());
+        drop(e);
+        conv::avisar(app, "Descargando el archivo…");
     }
-    let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("."));
-    let destino = ruta_libre(&dir, &nombre_archivo(id, md, &origen));
-    match std::fs::copy(&origen, &destino) {
-        Ok(_) => conv::avisar(app, &format!("Guardado en {}", destino.display())),
-        Err(err) => conv::avisar(app, &format!("No se pudo guardar el archivo: {err}")),
-    }
+    app.enviar(Comando::GuardarCopia { id: id.to_string(), media: md.clone(), nombre: nombre_archivo(id, md) });
 }
 
 // ---------------------------------------------------------------------------
@@ -542,9 +521,8 @@ fn visor_foto(app: &mut App, ctx: &egui::Context, id: String, md: Media) {
     }
     let pantalla = ctx.content_rect();
     let pos = d.galeria.iter().position(|(g, _)| *g == id);
-    let (izq, der, esc, espacio) = ctx.input(|i| {
-        (i.key_pressed(Key::ArrowLeft), i.key_pressed(Key::ArrowRight), i.key_pressed(Key::Escape), i.key_pressed(Key::Space))
-    });
+    let esc = capas::esc(ctx, capas::VISOR);
+    let (izq, der, espacio) = ctx.input(|i| (i.key_pressed(Key::ArrowLeft), i.key_pressed(Key::ArrowRight), i.key_pressed(Key::Space)));
     let mut ir_a: Option<usize> = None;
     let mut cerrar = false;
     let mut pulsado: Option<Boton> = None;
@@ -1159,16 +1137,13 @@ fn convertir(id: String, md: Media, origen: PathBuf, c: Compartida) {
     let tipo = tipo_doc(&md);
 
     if tipo == TipoDoc::Texto {
-        match std::fs::read(&origen) {
-            Ok(b) => {
+        // Solo el principio: un registro de 1 GB también es "texto".
+        const MAX: u64 = 200_000;
+        let mut b = Vec::new();
+        match std::fs::File::open(&origen).and_then(|f| std::io::Read::read_to_end(&mut std::io::Read::take(f, MAX), &mut b)) {
+            Ok(n) => {
                 let mut t = String::from_utf8_lossy(&b).into_owned();
-                const MAX: usize = 200_000;
-                if t.len() > MAX {
-                    let mut corte = MAX;
-                    while !t.is_char_boundary(corte) {
-                        corte -= 1;
-                    }
-                    t.truncate(corte);
+                if n as u64 == MAX {
                     t.push_str("\n\n…");
                 }
                 let t: Arc<str> = Arc::from(t.replace('\r', "").replace('\t', "    "));
@@ -1335,7 +1310,7 @@ fn visor_documento(app: &mut App, ctx: &egui::Context, id: String, md: Media) {
     let hay_paginas = !paginas.is_empty();
     let total_mostrar = if total > 0 { total } else { paginas.len() };
 
-    let esc = ctx.input(|i| i.key_pressed(Key::Escape));
+    let esc = capas::esc(ctx, capas::VISOR);
     let mut cerrar = false;
     let mut pulsado: Option<Boton> = None;
     let mut emoji: Option<&'static str> = None;

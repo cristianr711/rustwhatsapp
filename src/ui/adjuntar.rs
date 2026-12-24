@@ -1,12 +1,12 @@
 //! Menú de adjuntar: explorador de archivos del sistema (zenity en Linux, nativo en Windows/Mac),
-//! confirmación con comentario, cámara (tomar foto), contacto, encuesta y evento.
+//! confirmación con comentario, cámara (tomar foto), contacto y encuesta. El evento vive en ui/evento.rs.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 use egui::{Color32, Id, RichText, Vec2, vec2};
 
-use super::{App, CAMPO, FONDO_RIEL, GRIS, SOBRE_ACENTO, TEXTO, VERDE, fuente, negrita};
+use super::{App, CAMPO, FONDO_RIEL, GRIS, HOVER, SOBRE_ACENTO, TEXTO, VERDE, fuente, negrita};
 use crate::conexion::Comando;
 
 /// Qué se está adjuntando.
@@ -32,10 +32,11 @@ enum Dialogo {
     Camara { chat: String },
     Contacto { chat: String, busqueda: String },
     Encuesta { chat: String, pregunta: String, opciones: Vec<String>, multiple: bool },
-    Evento { chat: String, nombre: String, descripcion: String, fecha: String, hora: String, lugar: String, error: String },
 }
 
 static PENDIENTE: Mutex<Option<Pendiente>> = Mutex::new(None);
+/// Archivos soltados a la vez que esperan su turno para confirmarse.
+static COLA: Mutex<Vec<Pendiente>> = Mutex::new(Vec::new());
 static DIALOGO: Mutex<Option<Dialogo>> = Mutex::new(None);
 
 const EXT_IMAGEN: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
@@ -70,6 +71,35 @@ pub fn elegir(chat: &str, tipo: Tipo) {
     });
 }
 
+/// Archivos soltados sobre la ventana: se confirman uno por uno.
+pub fn confirmar_rutas(chat: &str, rutas: Vec<PathBuf>) {
+    let mut cola = COLA.lock().unwrap();
+    for ruta in rutas.into_iter().filter(|r| r.is_file()) {
+        let ext = ruta.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let tipo = if EXT_IMAGEN.contains(&ext.as_str()) || EXT_VIDEO.contains(&ext.as_str()) {
+            Tipo::FotoVideo
+        } else if EXT_AUDIO.contains(&ext.as_str()) {
+            Tipo::Audio
+        } else {
+            Tipo::Documento
+        };
+        cola.push(Pendiente { chat: chat.to_string(), ruta, tipo });
+    }
+    crate::estado::redibujar();
+}
+
+/// Imagen pegada del portapapeles: se guarda en la caché y se confirma como una foto.
+pub fn confirmar_imagen(chat: &str, img: &egui::ColorImage) -> Result<(), String> {
+    let [w, h] = img.size();
+    let bytes: Vec<u8> = img.pixels().iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
+    let rgba = image::RgbaImage::from_raw(w as u32, h as u32, bytes).ok_or("La imagen copiada no es válida")?;
+    let ruta = crate::estado::dir_cache("pegadas").join(format!("imagen-{}.png", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+    rgba.save(&ruta).map_err(|e| format!("No se pudo pegar la imagen: {e}"))?;
+    COLA.lock().unwrap().push(Pendiente { chat: chat.to_string(), ruta, tipo: Tipo::FotoVideo });
+    crate::estado::redibujar();
+    Ok(())
+}
+
 pub fn abrir_camara(chat: &str) {
     if let Err(e) = crate::videollamada::abrir_vista() {
         crate::estado::avisar_global(format!("No se pudo abrir la cámara: {e}"));
@@ -86,21 +116,13 @@ pub fn abrir_encuesta(chat: &str) {
     *DIALOGO.lock().unwrap() = Some(Dialogo::Encuesta { chat: chat.to_string(), pregunta: String::new(), opciones: vec![String::new(), String::new()], multiple: true });
 }
 
+/// "Crea un evento" (diálogo en ui/evento.rs, igual que WhatsApp Web).
 pub fn abrir_evento(chat: &str) {
-    let manana = chrono::Local::now() + chrono::Duration::days(1);
-    *DIALOGO.lock().unwrap() = Some(Dialogo::Evento {
-        chat: chat.to_string(),
-        nombre: String::new(),
-        descripcion: String::new(),
-        fecha: manana.format("%Y-%m-%d").to_string(),
-        hora: "18:00".into(),
-        lugar: String::new(),
-        error: String::new(),
-    });
+    super::evento::abrir_crear(chat);
 }
 
 /// Fondo oscuro + tarjeta centrada. Devuelve true si se pulsó fuera (cerrar).
-fn ventana(ctx: &egui::Context, id: &str, ancho: f32, contenido: impl FnOnce(&mut egui::Ui)) -> bool {
+pub(super) fn ventana(ctx: &egui::Context, id: &str, ancho: f32, contenido: impl FnOnce(&mut egui::Ui)) -> bool {
     let pantalla = ctx.content_rect();
     let mut fuera = false;
     egui::Area::new(Id::new((id, "fondo"))).order(egui::Order::Foreground).fixed_pos(pantalla.min).show(ctx, |ui| {
@@ -123,12 +145,24 @@ fn ventana(ctx: &egui::Context, id: &str, ancho: f32, contenido: impl FnOnce(&mu
     fuera
 }
 
-fn boton_verde(ui: &mut egui::Ui, texto: &str, activo: bool) -> bool {
+pub(super) fn boton_verde(ui: &mut egui::Ui, texto: &str, activo: bool) -> bool {
     ui.add_enabled(activo, egui::Button::new(RichText::new(texto).font(negrita(14.5)).color(SOBRE_ACENTO())).fill(VERDE()).corner_radius(18).min_size(vec2(100.0, 34.0)))
         .clicked()
 }
 
-fn campo(ui: &mut egui::Ui, texto: &mut String, pista: &str) -> egui::Response {
+/// Botón secundario de las ventanitas: texto verde sin relleno, igual de alto que el verde.
+pub(super) fn boton_plano(ui: &mut egui::Ui, texto: &str) -> egui::Response {
+    let g = ui.painter().layout_no_wrap(texto.to_string(), negrita(14.5), VERDE());
+    let (r, resp) = ui.allocate_exact_size(vec2((g.size().x + 28.0).max(80.0), 34.0), egui::Sense::click());
+    if resp.hovered() || resp.has_focus() {
+        ui.painter().rect_filled(r, 17.0, HOVER());
+    }
+    ui.painter().galley(r.center() - g.size() / 2.0, g, VERDE());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, texto));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+pub(super) fn campo(ui: &mut egui::Ui, texto: &mut String, pista: &str) -> egui::Response {
     ui.add(egui::TextEdit::singleline(texto).hint_text(pista).font(fuente(15.0)).desired_width(f32::INFINITY).margin(vec2(10.0, 8.0)).background_color(CAMPO()))
 }
 
@@ -147,10 +181,12 @@ pub fn dibujar(app: &mut App, ctx: &egui::Context) {
             }
         }
     }
+    // Eventos: panel "Detalles del evento" y diálogo "Crea un evento" / "Edita el evento".
+    super::evento::dibujar(app, ctx);
     confirmar_archivo(app, ctx);
     let dialogo = DIALOGO.lock().unwrap().clone();
     let Some(mut d) = dialogo else { return };
-    let mut cerrar = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let mut cerrar = super::capas::esc(ctx, super::capas::DIALOGO);
     match &mut d {
         Dialogo::Camara { chat } => {
             ctx.request_repaint_after(std::time::Duration::from_millis(40));
@@ -175,7 +211,7 @@ pub fn dibujar(app: &mut App, ctx: &egui::Context) {
                     if boton_verde(ui, "📷  Tomar foto", crate::videollamada::cuadro_propio().is_some()) {
                         tomar = true;
                     }
-                    if ui.button("Cancelar").clicked() {
+                    if boton_plano(ui, "Cancelar").clicked() {
                         cerrar = true;
                     }
                 });
@@ -198,7 +234,7 @@ pub fn dibujar(app: &mut App, ctx: &egui::Context) {
         Dialogo::Contacto { chat, busqueda } => {
             let lista: Vec<(String, String)> = {
                 let e = app.estado.lock().unwrap();
-                let q = busqueda.to_lowercase();
+                let q = super::sin_tildes(&busqueda);
                 let fuente_jids: Vec<String> = if e.datos.contactos.is_empty() {
                     e.datos.nombres.keys().cloned().collect()
                 } else {
@@ -211,7 +247,7 @@ pub fn dibujar(app: &mut App, ctx: &egui::Context) {
                         let n = e.nombre_de(&j);
                         (j, n)
                     })
-                    .filter(|(j, n)| q.is_empty() || n.to_lowercase().contains(&q) || j.contains(&q))
+                    .filter(|(j, n)| q.is_empty() || super::sin_tildes(&n).contains(&q) || j.contains(&q))
                     .collect();
                 v.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
                 v.truncate(200);
@@ -233,7 +269,7 @@ pub fn dibujar(app: &mut App, ctx: &egui::Context) {
                         }
                     }
                 });
-                if ui.button("Cancelar").clicked() {
+                if boton_plano(ui, "Cancelar").clicked() {
                     cerrar = true;
                 }
             }) {
@@ -273,7 +309,7 @@ pub fn dibujar(app: &mut App, ctx: &egui::Context) {
                     if boton_verde(ui, "Enviar", !pregunta.trim().is_empty() && validas >= 2) {
                         enviar = true;
                     }
-                    if ui.button("Cancelar").clicked() {
+                    if boton_plano(ui, "Cancelar").clicked() {
                         cerrar = true;
                     }
                 });
@@ -284,53 +320,6 @@ pub fn dibujar(app: &mut App, ctx: &egui::Context) {
                 let ops: Vec<String> = opciones.iter().map(|o| o.trim().to_string()).filter(|o| !o.is_empty()).collect();
                 app.enviar(Comando::CrearEncuesta { chat: chat.clone(), pregunta: pregunta.trim().to_string(), opciones: ops, multiple: *multiple });
                 cerrar = true;
-            }
-        }
-        Dialogo::Evento { chat, nombre, descripcion, fecha, hora, lugar, error } => {
-            let mut enviar = false;
-            if ventana(ctx, "adj-evento", 460.0, |ui| {
-                ui.label(RichText::new("Crear evento").font(negrita(18.0)).color(TEXTO()));
-                campo(ui, nombre, "Nombre del evento");
-                campo(ui, descripcion, "Descripción (opcional)");
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Fecha").color(GRIS()));
-                    ui.add(egui::TextEdit::singleline(fecha).hint_text("AAAA-MM-DD").desired_width(120.0).font(fuente(15.0)));
-                    ui.label(RichText::new("Hora").color(GRIS()));
-                    ui.add(egui::TextEdit::singleline(hora).hint_text("HH:MM").desired_width(70.0).font(fuente(15.0)));
-                });
-                campo(ui, lugar, "Ubicación (opcional)");
-                if !error.is_empty() {
-                    ui.label(RichText::new(error.as_str()).color(super::ROJO()));
-                }
-                ui.horizontal(|ui| {
-                    if boton_verde(ui, "Enviar", !nombre.trim().is_empty()) {
-                        enviar = true;
-                    }
-                    if ui.button("Cancelar").clicked() {
-                        cerrar = true;
-                    }
-                });
-            }) {
-                cerrar = true;
-            }
-            if enviar {
-                let texto = format!("{} {}", fecha.trim(), hora.trim());
-                match chrono::NaiveDateTime::parse_from_str(&texto, "%Y-%m-%d %H:%M")
-                    .ok()
-                    .and_then(|n| n.and_local_timezone(chrono::Local).single())
-                {
-                    Some(t) => {
-                        app.enviar(Comando::CrearEvento {
-                            chat: chat.clone(),
-                            nombre: nombre.trim().to_string(),
-                            descripcion: descripcion.clone(),
-                            inicio: t.timestamp(),
-                            lugar: lugar.clone(),
-                        });
-                        cerrar = true;
-                    }
-                    None => *error = "La fecha o la hora no son válidas (usa AAAA-MM-DD y HH:MM).".into(),
-                }
             }
         }
     }
@@ -344,11 +333,22 @@ pub fn dibujar(app: &mut App, ctx: &egui::Context) {
 
 /// Confirmación del archivo elegido: nombre, vista previa (fotos) y comentario.
 fn confirmar_archivo(app: &mut App, ctx: &egui::Context) {
-    let Some(p) = PENDIENTE.lock().unwrap().clone() else { return };
+    let p = {
+        let mut actual = PENDIENTE.lock().unwrap();
+        if actual.is_none() {
+            let mut cola = COLA.lock().unwrap();
+            if !cola.is_empty() {
+                *actual = Some(cola.remove(0));
+            }
+        }
+        actual.clone()
+    };
+    let Some(p) = p else { return };
+    let quedan = COLA.lock().unwrap().len();
     let id = Id::new("adj-comentario");
     let mut texto: String = ctx.data(|d| d.get_temp(id).unwrap_or_default());
     let mut enviar = false;
-    let mut cerrar = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let mut cerrar = super::capas::esc(ctx, super::capas::DIALOGO);
     let nombre = p.ruta.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let tam = std::fs::metadata(&p.ruta).map(|m| m.len()).unwrap_or(0);
     let es_video = crate::adjuntos::es_video(&p.ruta);
@@ -378,22 +378,36 @@ fn confirmar_archivo(app: &mut App, ctx: &egui::Context) {
                 });
             }
         }
-        ui.label(RichText::new(format!("{nombre} · {}", super::tamano(tam))).font(fuente(13.5)).color(GRIS()));
+        let mas = match quedan {
+            0 => String::new(),
+            1 => " · queda 1 archivo más".to_string(),
+            n => format!(" · quedan {n} archivos más"),
+        };
+        ui.label(RichText::new(format!("{nombre} · {}{mas}", super::tamano(tam))).font(fuente(13.5)).color(GRIS()));
         if p.tipo == Tipo::Sticker {
             ui.label(RichText::new("La imagen se convierte en sticker (512×512).").font(fuente(13.0)).color(GRIS()));
         }
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
         if con_comentario {
+            // Enter quita el foco del campo: hay que mirarlo antes de volver a pedirlo.
             let r = campo(ui, &mut texto, "Añade un comentario");
-            r.request_focus();
-            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            if enter && (r.lost_focus() || r.has_focus()) {
                 enviar = true;
+            } else {
+                r.request_focus();
             }
+        } else if enter && ui.memory(|m| m.focused().is_none()) {
+            enviar = true;
         }
         ui.horizontal(|ui| {
             if boton_verde(ui, "Enviar", true) {
                 enviar = true;
             }
-            if ui.button("Cancelar").clicked() {
+            if boton_plano(ui, "Cancelar").clicked() {
+                cerrar = true;
+            }
+            if quedan > 0 && boton_plano(ui, "Cancelar todos").clicked() {
+                COLA.lock().unwrap().clear();
                 cerrar = true;
             }
         });

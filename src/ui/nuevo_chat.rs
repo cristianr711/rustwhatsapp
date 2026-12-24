@@ -20,7 +20,7 @@ pub fn panel(app: &mut App, ui: &mut Ui, vista: Vista) {
         Vista::NuevoGrupo => miembros(app, ui),
         Vista::NombreGrupo => nombre_grupo(app, ui),
         Vista::NuevoContacto => nuevo_contacto(app, ui),
-        Vista::NuevaComunidad => nueva_comunidad(app, ui),
+        Vista::NuevaComunidad => nueva_comunidad(ui),
         _ => abrir_vista(ui.ctx(), Vista::Lista),
     }
 }
@@ -695,7 +695,7 @@ fn nuevo_contacto(app: &mut App, ui: &mut Ui) {
 // "Nueva comunidad" (§2.4.4)
 // ---------------------------------------------------------------------------
 
-fn nueva_comunidad(app: &mut App, ui: &mut Ui) {
+fn nueva_comunidad(ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     let r = ui.max_rect();
     if cabecera(ui, "Nueva comunidad") {
@@ -745,6 +745,6 @@ fn nueva_comunidad(app: &mut App, ui: &mut Ui) {
         ui.painter().hline((rect.left() + 30.0)..=(rect.right() - 30.0), rect.bottom() + 20.0, Stroke::new(1.0, DIVISOR()));
     });
     if empezar {
-        aviso(app, "Crear comunidades todavía no está disponible en este cliente");
+        super::grupos::nueva_comunidad();
     }
 }

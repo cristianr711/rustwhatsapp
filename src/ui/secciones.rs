@@ -23,10 +23,11 @@ use egui::{
     Vec2, pos2, vec2,
 };
 
+use super::capas;
 use super::chats::{self, Vista as VistaChats, casilla, interruptor, item};
 use super::{
     AZUL_VISTO, App, BURBUJA_OTRO, CAMPO, CHIP_SEL, CHIP_SEL_TEXTO, DIVISOR, FONDO, FONDO_RIEL, GRIS, GRIS_ICONO, HORA_BURBUJA, HOVER, ROJO,
-    Seccion, TEXTO, VERDE, boton_icono, color_nombre, emojis, etiqueta_dia, fecha_larga, fuente, hora_corta, hora_lista, iconos, mismo_dia,
+    Seccion, TEXTO, VERDE, boton_icono, emojis, etiqueta_dia, fecha_larga, fuente, hora_corta, hora_lista, iconos, mismo_dia,
     mmss, negrita, pintar_linea, tamano, una_linea,
 };
 use crate::conexion::Comando;
@@ -39,13 +40,8 @@ const VERDE_CLARO: Color32 = Color32::from_rgb(0xd9, 0xfd, 0xd3);
 const CREMA: Color32 = Color32::from_rgb(0xfc, 0xf5, 0xeb);
 const TRAZO: Color32 = Color32::from_rgb(0x1b, 0x1b, 0x1b);
 const VERDE_OSCURO: Color32 = Color32::from_rgb(0x0a, 0x7a, 0x45);
-/// Gris de los iconos grandes de las pantallas vacías.
-const GRIS_VACIO: Color32 = Color32::from_rgb(0x6b, 0x6e, 0x6e);
-/// Borde de botones contorneados y tarjetas.
-const BORDE: Color32 = Color32::from_rgb(0x3b, 0x3d, 0x3d);
 
 const SIN_LLAMADAS: &str = "Las llamadas no están disponibles en este cliente";
-const NO_DISPONIBLE: &str = "Esta función no está disponible en este cliente";
 
 /// Segundos que dura cada estado en el visor.
 const DURACION_ESTADO: f32 = 5.0;
@@ -157,7 +153,7 @@ fn cabecera_atras(ui: &mut Ui, titulo: &str, id: &str, cruz: bool) -> (Rect, boo
     })
     .on_hover_text(if cruz { "Cerrar" } else { "Atrás" });
     ui.painter().text(pos2(rect.left() + 62.0, y), Align2::LEFT_CENTER, titulo, negrita(19.0), TEXTO());
-    let escape = ui.input(|i| i.key_pressed(Key::Escape)) && !egui::Popup::is_any_open(ui.ctx()) && !hay_capa_encima(ui.ctx());
+    let escape = capas::esc(ui.ctx(), capas::PANEL);
     (rect, r.clicked() || escape)
 }
 
@@ -364,7 +360,7 @@ fn chip(ui: &mut Ui, pos: Pos2, t: &str, sel: bool, id: impl Hash + std::fmt::De
         if resp.hovered() {
             ui.painter().rect_filled(rect, 16.0, HOVER());
         }
-        ui.painter().rect_stroke(rect, 16.0, Stroke::new(1.0, BORDE), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(rect, 16.0, Stroke::new(1.0, super::BORDE()), egui::StrokeKind::Inside);
     }
     let color = if sel { CHIP_SEL_TEXTO() } else { GRIS() };
     ui.painter().galley(pos2(rect.left() + 14.0, rect.center().y - g.size().y / 2.0), g, color);
@@ -461,7 +457,7 @@ fn hay_capa_encima(ctx: &egui::Context) -> bool {
 
 /// Diálogo de confirmación modal. Devuelve `Some(true)` si confirma, `Some(false)` si cancela.
 fn dialogo_confirmar(ctx: &egui::Context, id: &str, titulo: &str, cuerpo: &str, boton: &str, peligro: bool) -> Option<bool> {
-    let mut res = if ctx.input(|i| i.key_pressed(Key::Escape)) { Some(false) } else { None };
+    let mut res = if capas::esc(ctx, capas::CONFIRMAR) { Some(false) } else { None };
     let pantalla = ctx.content_rect();
     egui::Area::new(Id::new(("confirmar", id))).order(egui::Order::Tooltip).fixed_pos(pantalla.min).show(ctx, |ui| {
         let (rect, fondo) = ui.allocate_exact_size(pantalla.size(), Sense::click());
@@ -487,7 +483,7 @@ fn dialogo_confirmar(ctx: &egui::Context, id: &str, titulo: &str, cuerpo: &str, 
         let wb = ancho_texto(&p, boton, negrita(14.5)) + 40.0;
         let b_ok = Rect::from_min_size(pos2(caja.right() - 24.0 - wb, caja.bottom() - 24.0 - 40.0), vec2(wb, 40.0));
         let b_cancelar = Rect::from_min_size(pos2(b_ok.left() - 12.0 - 110.0, b_ok.top()), vec2(110.0, 40.0));
-        if pildora(ui, b_cancelar, ("conf-cancelar", id), FONDO_RIEL(), "Cancelar", negrita(14.5), VERDE(), Some(BORDE)).clicked() {
+        if pildora(ui, b_cancelar, ("conf-cancelar", id), FONDO_RIEL(), "Cancelar", negrita(14.5), VERDE(), Some(super::BORDE())).clicked() {
             res = Some(false);
         }
         let (fondo_ok, texto_ok) = if peligro { (ROJO(), Color32::from_rgb(0x16, 0x17, 0x17)) } else { (VERDE(), Color32::BLACK) };
@@ -867,8 +863,9 @@ pub fn pantalla_qr(app: &mut App, ui: &mut Ui, fase: &Fase) {
         }
         }
 
-        // "Mantener la sesión iniciada" (casilla) y enlace decorativo.
-        let mantener: bool = leer(ui.ctx(), "qr_mantener").unwrap_or(true);
+        // "Mantener la sesión iniciada": sin marcar, se cierra sola al salir de la app (ver `Drop` de `App`).
+        let mut locales = super::ajustes::ajustes_locales(ui.ctx());
+        let mantener = locales.mantener_sesion;
         let texto_m = "Mantener la sesión iniciada";
         let wt = ancho_texto(&p, texto_m, fuente(14.5));
         let fila_m = Rect::from_center_size(pos2(qr.center().x, qr.bottom() + 34.0), vec2(wt + 30.0, 24.0));
@@ -876,7 +873,8 @@ pub fn pantalla_qr(app: &mut App, ui: &mut Ui, fase: &Fase) {
         casilla(&p, pos2(fila_m.left() + 9.0, fila_m.center().y), mantener);
         p.text(pos2(fila_m.left() + 30.0, fila_m.center().y), Align2::LEFT_CENTER, texto_m, fuente(14.5), TEXTO());
         if rm.clicked() {
-            guardar(ui.ctx(), "qr_mantener", !mantener);
+            locales.mantener_sesion = !mantener;
+            super::ajustes::guardar_locales(ui.ctx(), &locales);
         }
         let enlace = if modo_tel { "Iniciar sesión con código QR ›" } else { "Iniciar sesión con número de teléfono ›" };
         if enlace_verde(ui, pos2(qr.center().x, qr.bottom() + 76.0), Align2::CENTER_CENTER, enlace, negrita(14.5), "qr-telefono").clicked() {
@@ -933,6 +931,9 @@ fn tipo_llamada(entrante: bool, perdida: bool) -> (Icono, &'static str, Color32)
 
 /// Tarjeta verde oscura "Las notificaciones están desactivadas" (se puede cerrar).
 fn tarjeta_notificaciones(app: &App, ui: &mut Ui) {
+    if super::ajustes::notificaciones_activas(ui.ctx()) {
+        return;
+    }
     if leer::<bool>(ui.ctx(), "llamadas_notif_cerrada").unwrap_or(false) {
         return;
     }
@@ -943,7 +944,8 @@ fn tarjeta_notificaciones(app: &App, ui: &mut Ui) {
     campana_tachada(&p, pos2(r.left() + 34.0, r.center().y), 24.0, VERDE());
     pintar_linea(ui, pos2(r.left() + 68.0, r.top() + 12.0), "Las notificaciones están desactivadas.", fuente(14.5), TEXTO(), r.width() - 68.0 - 44.0);
     if enlace_verde(ui, pos2(r.left() + 68.0, r.top() + 42.0), Align2::LEFT_CENTER, "Activar", negrita(14.5), "notif-activar").clicked() {
-        aviso(app, "Las notificaciones de escritorio aún no están disponibles");
+        super::ajustes::activar_notificaciones(ui.ctx());
+        aviso(app, "Notificaciones activadas");
     }
     if boton_icono(ui, pos2(r.right() - 28.0, r.center().y), 16.0, "notif-cerrar", |p, c, _| iconos::cerrar(p, c, 20.0, TEXTO())).clicked() {
         guardar(ui.ctx(), "llamadas_notif_cerrada", true);
@@ -981,7 +983,7 @@ pub fn llamadas_lista(app: &mut App, ui: &mut Ui) {
         {
             borrar_seleccion = true;
         }
-        if ui.input(|i| i.key_pressed(Key::Escape)) && !hay_capa_encima(&ctx) {
+        if capas::esc(&ctx, capas::PANEL) {
             salir_seleccion = true;
         }
     } else {
@@ -1014,7 +1016,7 @@ pub fn llamadas_lista(app: &mut App, ui: &mut Ui) {
     tarjeta_notificaciones(app, ui);
 
     // Copia de las llamadas (ya vienen de la más reciente a la más antigua).
-    let filtro = app.busqueda_seccion.to_lowercase();
+    let filtro = super::sin_tildes(&app.busqueda_seccion);
     let filas: Vec<FilaLlamada> = {
         let e = app.estado.lock().unwrap();
         e.datos
@@ -1029,7 +1031,7 @@ pub fn llamadas_lista(app: &mut App, ui: &mut Ui) {
                 perdida: l.perdida,
                 duracion: l.duracion,
             })
-            .filter(|f| filtro.is_empty() || f.nombre.to_lowercase().contains(&filtro) || f.jid.contains(&filtro))
+            .filter(|f| filtro.is_empty() || super::sin_tildes(&f.nombre).contains(&filtro) || f.jid.contains(&filtro))
             .collect()
     };
     let elegida: Option<ClaveLlamada> = leer(&ctx, "llam_sel").unwrap_or(None);
@@ -1385,7 +1387,7 @@ fn detalle_llamada(app: &mut App, ui: &mut Ui, jid: &str) {
             let c = pos2(caja.center().x + (i as f32 - 1.0) * 96.0, caja.bottom() - 50.0);
             let b = Rect::from_center_size(c, vec2(84.0, 64.0));
             let resp = ui.interact(b, ui.id().with(("llam-det-b", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-            p.rect_stroke(b, 12.0, Stroke::new(1.0, BORDE), egui::StrokeKind::Inside);
+            p.rect_stroke(b, 12.0, Stroke::new(1.0, super::BORDE()), egui::StrokeKind::Inside);
             if resp.hovered() {
                 p.rect_filled(b.shrink(1.0), 12.0, HOVER());
             }
@@ -1465,14 +1467,12 @@ struct FilaEstado {
 }
 
 /// Estados vistos: "jid|id del último estado".
-fn vistos(ctx: &egui::Context) -> HashSet<String> {
-    leer::<HashSet<String>>(ctx, "estados_vistos").unwrap_or_default()
-}
 
-fn marcar_visto(ctx: &egui::Context, jid: &str, ultimo: &str) {
-    let mut v = vistos(ctx);
-    if v.insert(format!("{jid}|{ultimo}")) {
-        guardar(ctx, "estados_vistos", v);
+fn marcar_visto(app: &App, jid: &str, id: &str) {
+    let mut e = app.estado.lock().unwrap();
+    if e.datos.estados_vistos.get(jid).is_none_or(|x| x != id) {
+        e.datos.estados_vistos.insert(jid.to_string(), id.to_string());
+        e.sucio = true;
     }
 }
 
@@ -1547,8 +1547,13 @@ pub fn estados_lista(app: &mut App, ui: &mut Ui) {
             .collect();
         (e.datos.yo.clone(), filas)
     };
-    let vistos = vistos(&ctx);
-    let (nuevos, viejos): (Vec<&FilaEstado>, Vec<&FilaEstado>) = filas.iter().partition(|f| !vistos.contains(&format!("{}|{}", f.jid, f.ultimo_id)));
+    let (vistos, silencio) = {
+        let e = app.estado.lock().unwrap();
+        (e.datos.estados_vistos.clone(), e.datos.estados_silenciados.clone())
+    };
+    let (silenciados, filas): (Vec<FilaEstado>, Vec<FilaEstado>) = filas.into_iter().partition(|f| silencio.contains(&f.jid));
+    let silenciados: Vec<&FilaEstado> = silenciados.iter().collect();
+    let (nuevos, viejos): (Vec<&FilaEstado>, Vec<&FilaEstado>) = filas.iter().partition(|f| vistos.get(&f.jid) != Some(&f.ultimo_id));
 
     let mut abrir: Option<String> = None;
     egui::ScrollArea::vertical().id_salt("estados").auto_shrink([false, false]).show(ui, |ui| {
@@ -1566,11 +1571,11 @@ pub fn estados_lista(app: &mut App, ui: &mut Ui) {
         egui::Popup::menu(&resp).show(|ui| menu_anadir_estado(ui, &mut accion));
         ui.add_space(10.0);
 
-        if filas.is_empty() {
+        if filas.is_empty() && silenciados.is_empty() {
             ui.add_space(30.0);
             ui.vertical_centered(|ui| ui.label(egui::RichText::new("No hay actualizaciones recientes").color(GRIS()).font(fuente(14.0))));
         }
-        for (titulo, grupo, color) in [("RECIENTE", &nuevos, VERDE()), ("VISTO", &viejos, GRIS_VACIO)] {
+        for (titulo, grupo, color) in [("RECIENTE", &nuevos, VERDE()), ("VISTO", &viejos, super::GRIS_VACIO()), ("SILENCIADOS", &silenciados, super::GRIS_VACIO())] {
             if grupo.is_empty() {
                 continue;
             }
@@ -1595,6 +1600,13 @@ pub fn estados_lista(app: &mut App, ui: &mut Ui) {
                 if resp.clicked() {
                     abrir = Some(f.jid.clone());
                 }
+                let callado = silencio.contains(&f.jid);
+                resp.context_menu(|ui| {
+                    if ui.button(if callado { "Dejar de silenciar" } else { "Silenciar" }).clicked() {
+                        app.enviar(Comando::SilenciarEstados { jid: f.jid.clone(), silenciar: !callado });
+                        ui.close();
+                    }
+                });
             }
         }
         ui.add_space(12.0);
@@ -1701,7 +1713,7 @@ pub fn estados_derecha(app: &mut App, ui: &mut Ui) {
     let p = ui.painter().clone();
     let cx = r.center().x;
     let y0 = r.center().y - 120.0;
-    iconos::estados(&p, pos2(cx, y0), 64.0, GRIS_VACIO);
+    iconos::estados(&p, pos2(cx, y0), 64.0, super::GRIS_VACIO());
     p.text(pos2(cx, y0 + 78.0), Align2::CENTER_CENTER, "Comparte estados", fuente(30.0), TEXTO());
     let y = texto_centrado(&p, cx, y0 + 108.0, "Comparte fotos, videos y texto que desaparecen después de 24 horas.", fuente(16.0), GRIS(), (r.width() - 80.0).min(560.0));
     let yb = y + 54.0;
@@ -1727,7 +1739,7 @@ fn editor_estado_texto(app: &mut App, ctx: &egui::Context) {
         Some("all") => "Estado (Todos)",
         _ => "Estado",
     };
-    let escape = ctx.input(|i| i.key_pressed(Key::Escape));
+    let escape = capas::esc(ctx, capas::DIALOGO);
     let mut cerrar = false;
     if escape {
         if ed.emojis {
@@ -2001,7 +2013,7 @@ fn visor(app: &mut App, ctx: &egui::Context) {
     let dur = duracion_estado(&m);
     // Visto en la interfaz cuando se llega al último estado del contacto.
     if idx == n - 1 {
-        marcar_visto(ctx, &jid, &m.id);
+        marcar_visto(app, &jid, &m.id);
     }
 
     let id_respuesta = Id::new("est-responder");
@@ -2082,12 +2094,11 @@ fn visor(app: &mut App, ctx: &egui::Context) {
     }
 
     let mut mover = 0i32;
+    let esc = capas::esc(ctx, capas::VISTA);
     let mut cerrar = false;
     if !escribiendo && !hay_capa_encima(ctx) && !egui::Popup::is_any_open(ctx) {
+        cerrar = esc;
         ctx.input(|i| {
-            if i.key_pressed(Key::Escape) {
-                cerrar = true;
-            }
             if i.key_pressed(Key::ArrowLeft) {
                 mover = -1;
             }
@@ -2426,7 +2437,8 @@ fn visor(app: &mut App, ctx: &egui::Context) {
     guardar(ctx, "est_mantenido", mantener);
     guardar(ctx, "est_pulsado", pulsado_desde);
     if silenciar_contacto {
-        aviso(app, "Silenciar los estados de un contacto no está disponible en este cliente");
+        app.enviar(Comando::SilenciarEstados { jid: jid.clone(), silenciar: true });
+        aviso(app, "Se silenciaron sus actualizaciones de estado");
     }
 
     if ir_al_chat {
@@ -2505,7 +2517,7 @@ enum AccCanal {
     Fijar(String, bool),
     Silenciar(String, bool),
     NoLeido(String, bool),
-    CopiarEnlace,
+    CopiarEnlace(String),
     Dejar(String),
 }
 
@@ -2607,7 +2619,7 @@ fn menu_fila_canal(ui: &mut Ui, f: &FilaCanal, acc: &mut Option<AccCanal>) {
         a = Some(AccCanal::NoLeido(f.id.clone(), true));
     }
     if item(ui, iconos::enlace, "Copiar enlace", TEXTO()).clicked() {
-        a = Some(AccCanal::CopiarEnlace);
+        a = Some(AccCanal::CopiarEnlace(f.id.clone()));
     }
     if item(ui, iconos::salir, "Dejar de seguir", TEXTO()).clicked() {
         a = Some(AccCanal::Dejar(f.id.clone()));
@@ -2670,7 +2682,7 @@ pub fn canales_lista(app: &mut App, ui: &mut Ui) {
     });
     buscador(ui, &mut app.busqueda_seccion, "Buscar", "canales");
 
-    let filtro = app.busqueda_seccion.to_lowercase();
+    let filtro = super::sin_tildes(&app.busqueda_seccion);
     let (mut filas, directorio): (Vec<FilaCanal>, Vec<crate::estado::CanalDirectorio>) = {
         let e = app.estado.lock().unwrap();
         let filas = e
@@ -2686,12 +2698,12 @@ pub fn canales_lista(app: &mut App, ui: &mut Ui) {
                 silenciado: c.silenciado,
                 ultimo: c.mensajes.last().cloned(),
             })
-            .filter(|f| filtro.is_empty() || f.nombre.to_lowercase().contains(&filtro))
+            .filter(|f| filtro.is_empty() || super::sin_tildes(&f.nombre).contains(&filtro))
             .collect();
         let dir = e
             .directorio
             .iter()
-            .filter(|d| filtro.is_empty() || d.nombre.to_lowercase().contains(&filtro))
+            .filter(|d| filtro.is_empty() || super::sin_tildes(&d.nombre).contains(&filtro))
             .take(5)
             .cloned()
             .collect();
@@ -2783,7 +2795,7 @@ pub fn canales_lista(app: &mut App, ui: &mut Ui) {
             let rb = fr.shrink2(vec2(20.0, 4.0));
             let resp = ui.interact(rb, ui.id().with(("can-boton", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
             ui.painter().rect_filled(rb, 21.0, if resp.hovered() { HOVER() } else { FONDO() });
-            ui.painter().rect_stroke(rb, 21.0, Stroke::new(1.0, BORDE), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(rb, 21.0, Stroke::new(1.0, super::BORDE()), egui::StrokeKind::Inside);
             let wt = ancho_texto(ui.painter(), texto, negrita(14.5));
             let x0 = rb.center().x - (wt + 26.0) / 2.0;
             icono(ui.painter(), pos2(x0 + 9.0, rb.center().y), 18.0, VERDE());
@@ -2827,14 +2839,20 @@ fn aplicar_acc_canal(app: &mut App, ctx: &egui::Context, a: AccCanal) {
             guardar(ctx, "can_info", true);
         }
         AccCanal::Fijar(id, si) => cambiar_canal(app, &id, None, |c| c.fijado = si),
-        AccCanal::Silenciar(id, si) => cambiar_canal(
-            app,
-            &id,
-            Some(if si { "Canal silenciado en este equipo" } else { "Se desactivó el silencio en este equipo" }),
-            |c| c.silenciado = si,
-        ),
+        AccCanal::Silenciar(id, si) => {
+            cambiar_canal(app, &id, Some(if si { "Canal silenciado" } else { "Se desactivó el silencio del canal" }), |c| c.silenciar(if si { -1 } else { 0 }));
+            app.enviar(Comando::SilenciarCanal { jid: id, silenciar: si });
+        }
         AccCanal::NoLeido(id, si) => cambiar_canal(app, &id, None, |c| c.no_leidos = if si { c.no_leidos.max(1) } else { 0 }),
-        AccCanal::CopiarEnlace => aviso(app, "El enlace del canal no está disponible en este cliente"),
+        AccCanal::CopiarEnlace(id) => {
+            let enlace = app.estado.lock().unwrap().datos.chats.get(&id).map(|c| c.enlace.clone()).unwrap_or_default();
+            if enlace.is_empty() {
+                aviso(app, "WhatsApp no dio un enlace para este canal");
+            } else {
+                ctx.copy_text(enlace);
+                aviso(app, "Enlace del canal copiado");
+            }
+        }
         AccCanal::Dejar(id) => guardar(ctx, "can_dejar", Some(id)),
     }
 }
@@ -2910,10 +2928,10 @@ fn buscar_canales(app: &mut App, ui: &mut Ui) {
     }
     let region: String = leer(&ctx, "can_region").unwrap_or_default();
 
-    let filtro = busq.to_lowercase();
+    let filtro = super::sin_tildes(&busq);
     let directorio: Vec<crate::estado::CanalDirectorio> = {
         let e = app.estado.lock().unwrap();
-        e.directorio.iter().filter(|d| filtro.is_empty() || d.nombre.to_lowercase().contains(&filtro)).cloned().collect()
+        e.directorio.iter().filter(|d| filtro.is_empty() || super::sin_tildes(&d.nombre).contains(&filtro)).cloned().collect()
     };
     let pedido = leer::<bool>(&ctx, "can_dir_pedido").unwrap_or(false);
 
@@ -3001,7 +3019,7 @@ fn dialogo_region(app: &mut App, ctx: &egui::Context) {
     }
     let actual: String = leer(ctx, "can_region").unwrap_or_default();
     let mut busq: String = leer(ctx, "can_region_busq").unwrap_or_default();
-    let mut cerrar = ctx.input(|i| i.key_pressed(Key::Escape));
+    let mut cerrar = capas::esc(ctx, capas::DIALOGO);
     let mut elegido: Option<&'static str> = None;
     let pantalla = ctx.content_rect();
     let caja = Rect::from_center_size(pantalla.center(), vec2(420.0_f32.min(pantalla.width() - 40.0), (pantalla.height() - 80.0).clamp(300.0, 560.0)));
@@ -3048,7 +3066,7 @@ fn canales_vacio(app: &mut App, ui: &mut Ui) {
     let p = ui.painter().clone();
     let cx = r.center().x;
     let y0 = r.center().y - 120.0;
-    iconos::canales(&p, pos2(cx, y0), 64.0, GRIS_VACIO);
+    iconos::canales(&p, pos2(cx, y0), 64.0, super::GRIS_VACIO());
     p.text(pos2(cx, y0 + 80.0), Align2::CENTER_CENTER, "Descubre canales", fuente(30.0), TEXTO());
     let y = texto_centrado(
         &p,
@@ -3241,7 +3259,7 @@ fn vista_canal(app: &mut App, ui: &mut Ui, id: &str, d: &DatosCanal) {
             let maxw = (ancho * 0.7).min(520.0);
             let mut ts_prev = 0i64;
             let mut alguno = false;
-            for m in d.mensajes.iter().filter(|m| filtro.is_empty() || m.texto.to_lowercase().contains(&filtro)) {
+            for m in d.mensajes.iter().filter(|m| filtro.is_empty() || super::sin_tildes(&m.texto).contains(&filtro)) {
                 alguno = true;
                 // Pastilla de día.
                 if ts_prev == 0 || !mismo_dia(ts_prev, m.ts) {
@@ -3521,7 +3539,7 @@ fn panel_info_canal(app: &mut App, ui: &mut Ui, id: &str, d: &DatosCanal) {
         for (i, (t, ic)) in botones.iter().enumerate() {
             let caja = Rect::from_min_size(pos2(x0 + i as f32 * (wb + 8.0), rb.top() + 12.0), vec2(wb, 70.0));
             let resp = ui.interact(caja, ui.id().with(("info-can-b", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-            p.rect_stroke(caja, 12.0, Stroke::new(1.0, BORDE), egui::StrokeKind::Inside);
+            p.rect_stroke(caja, 12.0, Stroke::new(1.0, super::BORDE()), egui::StrokeKind::Inside);
             if resp.hovered() {
                 p.rect_filled(caja.shrink(1.0), 12.0, HOVER());
             }
@@ -3640,7 +3658,7 @@ fn dialogo_crear_canal(app: &mut App, ctx: &egui::Context) {
     let paso: u8 = leer(ctx, "crear_canal_paso").unwrap_or(0);
     let mut nombre: String = leer(ctx, "crear_canal_nombre").unwrap_or_default();
     let mut desc: String = leer(ctx, "crear_canal_desc").unwrap_or_default();
-    let mut cerrar = ctx.input(|i| i.key_pressed(Key::Escape));
+    let mut cerrar = capas::esc(ctx, capas::DIALOGO);
     let mut continuar = false;
     let pantalla = ctx.content_rect();
 
@@ -3745,7 +3763,7 @@ fn dialogo_crear_canal(app: &mut App, ctx: &egui::Context) {
                         aviso(app, "Creando canal…");
                         cerrar = true;
                     }
-                    if ui.button("Cancelar").clicked() {
+                    if super::adjuntar::boton_plano(ui, "Cancelar").clicked() {
                         cerrar = true;
                     }
                 });
@@ -3787,7 +3805,14 @@ pub fn comunidades_lista(app: &mut App, ui: &mut Ui) {
     {
         nueva = true;
     }
-    // Este cliente todavía no recibe la lista de comunidades: se muestra el estado vacío.
+    let comunidades = app.estado.lock().unwrap().datos.comunidades.clone();
+    if !comunidades.is_empty() {
+        lista_de_comunidades(app, ui, &comunidades);
+        if nueva {
+            ir_nueva_comunidad(app, &ctx);
+        }
+        return;
+    }
     egui::ScrollArea::vertical().id_salt("comunidades").auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let ancho = ui.available_width();
@@ -3818,12 +3843,57 @@ pub fn comunidades_lista(app: &mut App, ui: &mut Ui) {
     }
 }
 
+/// Cada comunidad con sus grupos; el clic abre el chat del grupo.
+fn lista_de_comunidades(app: &mut App, ui: &mut Ui, comunidades: &[crate::estado::Comunidad]) {
+    let mut abrir = None;
+    egui::ScrollArea::vertical().id_salt("comunidades").auto_shrink([false, false]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        for c in comunidades {
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::hover());
+            let ca = pos2(r.left() + 42.0, r.center().y);
+            ui.painter().rect_filled(Rect::from_center_size(ca, Vec2::splat(46.0)), 14.0, super::AVATAR_FONDO());
+            iconos::comunidades(ui.painter(), ca, 26.0, GRIS_ICONO());
+            pintar_linea(ui, pos2(r.left() + 78.0, r.top() + 14.0), &c.nombre, negrita(16.5), TEXTO(), r.width() - 90.0);
+            let n = c.grupos.len();
+            pintar_linea(ui, pos2(r.left() + 78.0, r.top() + 39.0), &if n == 1 { "1 grupo".to_string() } else { format!("{n} grupos") }, fuente(13.0), GRIS(), r.width() - 90.0);
+            for g in &c.grupos {
+                let (r, resp) = fila(ui, 60.0, false);
+                let cg = pos2(r.left() + 54.0, r.center().y);
+                if g.avisos {
+                    ui.painter().circle_filled(cg, 18.0, CHIP_SEL());
+                    iconos::campana(ui.painter(), cg, 18.0, VERDE());
+                } else {
+                    app.dibujar_avatar(ui, cg, 18.0, &g.jid);
+                }
+                pintar_linea(ui, pos2(r.left() + 86.0, r.top() + 11.0), if g.avisos { "Avisos" } else { &g.nombre }, fuente(15.5), TEXTO(), r.width() - 100.0);
+                if g.miembros > 0 {
+                    pintar_linea(ui, pos2(r.left() + 86.0, r.top() + 33.0), &format!("{} miembros", g.miembros), fuente(12.5), GRIS(), r.width() - 100.0);
+                }
+                if resp.clicked() {
+                    abrir = Some((g.jid.clone(), g.nombre.clone()));
+                }
+            }
+            ui.add_space(10.0);
+            ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, DIVISOR()));
+        }
+    });
+    if let Some((jid, nombre)) = abrir {
+        let soy_miembro = app.estado.lock().unwrap().datos.chats.contains_key(&jid);
+        if soy_miembro {
+            app.seccion = Seccion::Chats;
+            app.abrir_chat(&jid);
+        } else {
+            aviso(app, &format!("Todavía no formas parte de \"{nombre}\""));
+        }
+    }
+}
+
 pub fn comunidades_derecha(_app: &mut App, ui: &mut Ui) {
     let r = ui.max_rect();
     let p = ui.painter().clone();
     let cx = r.center().x;
     let y0 = r.center().y - 100.0;
-    iconos::comunidades(&p, pos2(cx, y0), 72.0, GRIS_VACIO);
+    iconos::comunidades(&p, pos2(cx, y0), 72.0, super::GRIS_VACIO());
     p.text(pos2(cx, y0 + 84.0), Align2::CENTER_CENTER, "Crea comunidades", fuente(30.0), TEXTO());
     texto_centrado(
         &p,
@@ -3878,6 +3948,7 @@ enum AccMedia {
     Responder(String),
     Descargar(String),
     Copiar(String),
+    CopiarImagen(String),
     Reenviar(String),
     Eliminar(String),
 }
@@ -3931,7 +4002,7 @@ fn menu_elemento(ui: &mut Ui, clave: &str, copiar: &str, descargable: bool, acc:
         a = Some(AccMedia::Descargar(k.clone()));
     }
     if item(ui, icono_copiar, "Copiar", TEXTO()).clicked() {
-        a = Some(AccMedia::Copiar(copiar.to_string()));
+        a = Some(if copiar.is_empty() { AccMedia::CopiarImagen(clave.to_string()) } else { AccMedia::Copiar(copiar.to_string()) });
     }
     if item(ui, icono_reenviar, "Reenviar", TEXTO()).clicked() {
         a = Some(AccMedia::Reenviar(k.clone()));
@@ -3954,8 +4025,7 @@ pub fn multimedia_modal(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let mut seleccion: Option<HashSet<String>> = leer(ctx, "mm_sel").unwrap_or(None);
-    let encima = hay_capa_encima(ctx) || egui::Popup::is_any_open(ctx);
-    if ctx.input(|i| i.key_pressed(Key::Escape)) && !encima {
+    if capas::esc(ctx, capas::VISTA) {
         if seleccion.is_some() {
             guardar(ctx, "mm_sel", None::<HashSet<String>>);
         } else {
@@ -3968,7 +4038,7 @@ pub fn multimedia_modal(app: &mut App, ctx: &egui::Context) {
     // Orden: 0 más recientes, 1 más antiguos, 2 más largos. Remitente: 0 todos, 1 tú, 2 otras personas.
     let orden: u8 = leer(ctx, "mm_orden").unwrap_or(0);
     let remitente: u8 = leer(ctx, "mm_remitente").unwrap_or(0);
-    let filtro = busqueda.to_lowercase();
+    let filtro = super::sin_tildes(&busqueda);
 
     // Copia de los datos de todos los chats.
     let (mut fotos, mut docs, mut enlaces, objetivos) = {
@@ -3980,7 +4050,7 @@ pub fn multimedia_modal(app: &mut App, ctx: &egui::Context) {
         for c in e.datos.chats.values().filter(|c| c.id != "status@broadcast") {
             let nombre = e.nombre_de(&c.id);
             let es_grupo = c.id.ends_with("@g.us");
-            let coincide_chat = filtro.is_empty() || nombre.to_lowercase().contains(&filtro);
+            let coincide_chat = filtro.is_empty() || super::sin_tildes(&nombre).contains(&filtro);
             for m in c.mensajes.iter().filter(|m| !m.eliminado) {
                 if (remitente == 1 && !m.de_mi) || (remitente == 2 && m.de_mi) {
                     continue;
@@ -3999,7 +4069,7 @@ pub fn multimedia_modal(app: &mut App, ctx: &egui::Context) {
                     (nombre.clone(), c.id.clone())
                 };
                 let clave = clave_mensaje(&c.id, &m.id);
-                let coincide = coincide_chat || m.texto.to_lowercase().contains(&filtro) || quien.to_lowercase().contains(&filtro);
+                let coincide = coincide_chat || super::sin_tildes(&m.texto).contains(&filtro) || super::sin_tildes(&quien).contains(&filtro);
                 let mut usado = false;
                 if let Some(med) = &m.media {
                     match med.tipo {
@@ -4007,7 +4077,7 @@ pub fn multimedia_modal(app: &mut App, ctx: &egui::Context) {
                             fotos.push(ItemMedia { clave: clave.clone(), id: m.id.clone(), media: med.clone(), ts: m.ts, remitente: quien.clone(), texto: m.texto.clone() });
                             usado = true;
                         }
-                        TipoMedia::Documento if coincide || med.nombre.to_lowercase().contains(&filtro) => {
+                        TipoMedia::Documento if coincide || super::sin_tildes(&med.nombre).contains(&filtro) => {
                             docs.push(ItemMedia { clave: clave.clone(), id: m.id.clone(), media: med.clone(), ts: m.ts, remitente: quien.clone(), texto: m.texto.clone() });
                             usado = true;
                         }
@@ -4016,7 +4086,7 @@ pub fn multimedia_modal(app: &mut App, ctx: &egui::Context) {
                 }
                 if tiene_enlace {
                     for url in enlaces_de(&m.texto) {
-                        if coincide || url.to_lowercase().contains(&filtro) {
+                        if coincide || super::sin_tildes(&url).contains(&filtro) {
                             let resto = m.texto.replace(&url, "");
                             enlaces.push(ItemEnlace {
                                 clave: clave.clone(),
@@ -4111,7 +4181,7 @@ pub fn multimedia_modal(app: &mut App, ctx: &egui::Context) {
         let yi = cab.center().y;
         if seleccion.is_some() {
             let b = Rect::from_min_size(pos2(cab.right() - 20.0 - 104.0, yi - 18.0), vec2(104.0, 36.0));
-            if pildora(ui, b, "mm-cancelar", FONDO_RIEL(), "Cancelar", negrita(14.5), VERDE(), Some(BORDE)).clicked() {
+            if pildora(ui, b, "mm-cancelar", FONDO_RIEL(), "Cancelar", negrita(14.5), VERDE(), Some(super::BORDE())).clicked() {
                 barra = Some(9);
             }
         } else {
@@ -4162,7 +4232,7 @@ pub fn multimedia_modal(app: &mut App, ctx: &egui::Context) {
             p.hline(bb.x_range(), bb.top(), Stroke::new(1.0, DIVISOR()));
             let n = sel.len();
             let activo = n > 0;
-            let color = if activo { TEXTO() } else { GRIS_VACIO };
+            let color = if activo { TEXTO() } else { super::GRIS_VACIO() };
             if boton_icono(ui, pos2(bb.left() + 36.0, bb.center().y), 18.0, "mm-b-borrar", |p, c, _| iconos::papelera(p, c, 22.0, color)).on_hover_text("Eliminar").clicked()
                 && activo
             {
@@ -4279,11 +4349,12 @@ pub fn multimedia_modal(app: &mut App, ctx: &egui::Context) {
                 }
             }
             AccMedia::Copiar(t) => {
-                if t.is_empty() {
-                    aviso(app, "Copiar imágenes no está disponible en este cliente");
-                } else {
-                    ctx.copy_text(t);
-                    aviso(app, "Copiado");
+                ctx.copy_text(t);
+                aviso(app, "Copiado");
+            }
+            AccMedia::CopiarImagen(k) => {
+                if let Some(Objetivo { id, media: Some(m), .. }) = objetivos.get(&k) {
+                    super::conversacion::copiar_imagen(app, ctx, id, m);
                 }
             }
             AccMedia::Reenviar(k) => {
@@ -4578,7 +4649,7 @@ fn selector_reenvio(app: &mut App, ctx: &egui::Context) {
         e.chats_ordenados().iter().map(|c| (c.id.clone(), e.nombre_de(&c.id))).collect()
     };
     let filtro = chats::clave_orden(&rv.busqueda);
-    let mut cerrar = ctx.input(|i| i.key_pressed(Key::Escape));
+    let mut cerrar = capas::esc(ctx, capas::DIALOGO);
     let mut enviar = false;
     let pantalla = ctx.content_rect();
     let nombres: Vec<String> = rv.destinos.iter().map(|d| lista_chats.iter().find(|(j, _)| j == d).map(|(_, n)| n.clone()).unwrap_or_else(|| d.clone())).collect();

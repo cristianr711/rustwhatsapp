@@ -9,7 +9,10 @@ Claude Code ──stdio/MCP──> mcp/whatsapp_mcp.py ──socket Unix──> 
 
 - Socket: `$XDG_RUNTIME_DIR/whatsapp-rust/control.sock` (o `/tmp/whatsapp-rust-$USER.sock`), permisos 0600.
 - Requisitos: solo Python 3 (biblioteca estándar). La app debe estar abierta y conectada.
-- Los chats restringidos (con código secreto) y los estados no son accesibles por aquí.
+- Los chats restringidos (con código secreto) y los estados no son accesibles por aquí, ni nada mientras la
+  app esté bloqueada con contraseña.
+- Enviar deja el mensaje en cola: para saber si salió, mira el campo `envio` en `whatsapp_leer_mensajes`
+  (`en_cola`, `enviado`, `entregado`, `leido` o `fallido`).
 
 ## Registrar en Claude Code
 
@@ -27,6 +30,7 @@ Comprobar: `claude mcp list` (o `/mcp` dentro de Claude Code).
 | `whatsapp_listar_chats` | `{limite?, solo_no_leidos?, buscar?}` chats por recientes | lectura |
 | `whatsapp_leer_mensajes` | `{chat, limite?=30}` últimos mensajes (no marca leído) | lectura |
 | `whatsapp_buscar_contacto` | `{texto}` → jid y nombre | lectura |
+| `whatsapp_buscar_mensajes` | `{texto, limite?=20}` busca dentro de todos los chats | lectura |
 | `whatsapp_enviar_mensaje` | `{chat, texto, responder_a_id?}` | **acción real** |
 | `whatsapp_marcar_leido` | `{chat}` (manda palomitas azules) | **acción real** |
 | `whatsapp_enviar_archivo` | `{chat, ruta absoluta, texto?, como_documento?}` | **acción real** |

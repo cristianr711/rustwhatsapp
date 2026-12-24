@@ -1,6 +1,6 @@
 diff -ru a/src/client/app_state.rs b/src/client/app_state.rs
---- a/src/client/app_state.rs	2026-12-13 17:42:23.270508695 -0500
-+++ b/src/client/app_state.rs	2026-12-13 17:42:23.321335321 -0500
+--- a/src/client/app_state.rs	2026-12-24 14:06:53.999087004 -0500
++++ b/src/client/app_state.rs	2026-12-24 14:06:54.033809905 -0500
 @@ -4778,6 +4778,16 @@
              return report("nct_salt", m, outcome, effect_detail);
          }
@@ -18,9 +18,30 @@ diff -ru a/src/client/app_state.rs b/src/client/app_state.rs
          // Delegate chat-related mutations (mute, pin, archive, star, contact, etc.).
          // Runs before the Set-only gate below because contact deletion arrives as
          // a `Remove`; the handler claims nothing else on that operation.
+diff -ru a/src/features/events.rs b/src/features/events.rs
+--- a/src/features/events.rs	2026-12-24 14:06:54.003346685 -0500
++++ b/src/features/events.rs	2026-12-24 14:06:54.041644844 -0500
+@@ -209,6 +209,8 @@
+         proto.location = params.location.into();
+         proto.is_schedule_call = params.is_scheduled_call;
+         proto.extra_guests_allowed = params.extra_guests_allowed;
++        // [parche whatsapp-rust-nativo] WhatsApp Web siempre manda este campo al crear un evento.
++        proto.is_canceled = Some(false);
+         proto
+     }
+ }
+@@ -238,7 +240,7 @@
+         assert_eq!(msg.join_link.as_deref(), Some("https://call"));
+         assert_eq!(msg.is_schedule_call, Some(true));
+         assert_eq!(msg.extra_guests_allowed, Some(true));
+-        assert!(msg.is_canceled.is_none());
++        assert_eq!(msg.is_canceled, Some(false));
+     }
+ 
+     #[tokio::test]
 diff -ru a/src/lib.rs b/src/lib.rs
---- a/src/lib.rs	2026-12-13 17:42:23.277771775 -0500
-+++ b/src/lib.rs	2026-12-13 17:42:23.318656430 -0500
+--- a/src/lib.rs	2026-12-24 14:06:54.007309465 -0500
++++ b/src/lib.rs	2026-12-24 14:06:54.032620124 -0500
 @@ -461,6 +461,12 @@
  pub use wacore::time::{self, Timestamp};
  pub use waproto::protobuf;

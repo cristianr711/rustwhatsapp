@@ -19,6 +19,8 @@ eframe = { version = "0.38", default-features = false, features = ["glow", "defa
 # Verificar el código secreto de chats restringidos del teléfono (PBKDF2-HMAC-SHA512/384).
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 sha2 = "0.10"
+# Sal aleatoria de la contraseña del bloqueo de la app (ya la usa la librería de WhatsApp).
+getrandom = "0.4"
 # Leer el portapapeles desde el menú del clic derecho ("Pegar").
 arboard = { version = "3.7", default-features = false }
 egui = "0.38"

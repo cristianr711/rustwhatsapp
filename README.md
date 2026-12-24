@@ -46,16 +46,24 @@
 
 | | |
 |---|---|
-| 💬 **Chats** | Lista igual a WhatsApp Web, filtros, archivados, fijados, silenciados, chats restringidos con código secreto, favoritos, selección múltiple |
-| ✍️ **Mensajes** | Responder (doble clic), citar y saltar al original, reaccionar, reenviar, editar, eliminar, destacar, info del mensaje, "Reenviado", vista previa de enlaces |
-| 🖼️ **Multimedia** | Visor de fotos con zoom y miniaturas, **videos dentro de la app**, notas de voz, stickers animados y con sonido, panel de stickers |
+| 💬 **Chats** | Lista igual a WhatsApp Web, filtros, archivados, fijados, silenciados (8 horas, 1 semana o siempre), favoritos, **listas propias** sincronizadas con el teléfono, borradores, selección múltiple y chats restringidos con el código secreto del teléfono |
+| 🔎 **Búsqueda** | Chats, contactos y **dentro de todos los mensajes**, sin importar tildes; dentro de un chat resalta lo encontrado |
+| ✍️ **Mensajes** | Escritura en varias líneas, **negrita, cursiva, tachado, código, citas y listas**, enlaces y teléfonos que se pulsan, menciones con `@`, seleccionar y copiar texto, responder (doble clic), reaccionar, reenviar, editar, eliminar, destacar, fijar, temporales |
+| 📤 **Envío fiable** | El mensaje aparece al instante; sin conexión queda en cola y **sale solo al volver la red**, aunque hayas cerrado la app. Los que fallan se reintentan sin duplicarse, y el ✓ solo sale cuando el servidor lo confirma |
+| 🖼️ **Multimedia** | Pegar imágenes con <kbd>Ctrl</kbd>+<kbd>V</kbd> y **arrastrar archivos**, visor con zoom y miniaturas, **videos dentro de la app**, stickers animados y con sonido. Archivos de **hasta 2 GB** sin llenar la memoria. Las fotos y los estados salen **sin metadatos** (ni la ubicación donde se tomaron) |
+| 🎤 **Notas de voz** | Grabar, forma de onda real, velocidad 1× / 1,5× / 2× sin cambiar el tono, saltar a cualquier punto y reproducción seguida |
 | 📄 **Documentos** | **PDF, Word, PowerPoint y Excel se ven dentro de la app**, página por página |
-| 📞 **Llamadas** | Llamadas de voz entrantes y salientes, silenciar micrófono, registro de llamadas |
-| 🟢 **Estados** | Ver estados que avanzan solos (los de video se reproducen automáticamente), publicar estados de texto, foto y video |
-| 📢 **Canales y comunidades** | Canales que sigues, buscar canales por categoría y país, crear y seguir canales |
-| 🎨 **Personalización** | 9 temas, color de acento, colores avanzados, fondo del chat (color, degradado, imagen o **fondo animado** de video/GIF), **modo ambiente** como YouTube |
+| 📊 **Encuestas y eventos** | Crear, votar, ver resultados, responder si asistes, editar, cancelar y añadir al calendario |
+| 👨‍👩‍👧 **Grupos** | Crear, añadir y quitar miembros, administradores, permisos, asunto, descripción, foto y enlace de invitación |
+| 📞 **Llamadas** | Llamadas de voz y **videollamadas** 1 a 1, compartir pantalla, timbre, silenciar y registro de llamadas |
+| 🟢 **Estados** | Ver estados que avanzan solos, silenciar contactos, publicar estados de texto, foto y video |
+| 📢 **Canales** | Canales que sigues, buscar y seguir canales, crear los tuyos |
+| 🔔 **Notificaciones y bandeja** | Una por chat, con "Marcar como leído"; **sigue recibiendo mensajes en la bandeja del sistema** al cerrar la ventana, y puede arrancar con el equipo |
+| 🔒 **Privacidad** | Bloqueo con contraseña (y automático por inactividad), datos legibles solo para tu usuario, los archivos que pueden ejecutar programas nunca se abren solos, y al cerrar sesión no queda nada en el equipo |
+| 🎨 **Personalización** | 9 temas, color de acento, colores avanzados, **packs de emojis**, fondo del chat (color, degradado, imagen o **animado**), **modo ambiente** como YouTube |
+| ⌨️ **Atajos** | 25 atajos de teclado (<kbd>Ctrl</kbd>+<kbd>N</kbd> nuevo chat, <kbd>Ctrl</kbd>+<kbd>Tab</kbd> siguiente, <kbd>Ctrl</kbd>+<kbd>1</kbd>…<kbd>9</kbd>…) |
 | 👥 **Varias cuentas** | Cambia entre cuentas como en Karere |
-| 🤖 **Control con IA (MCP)** | Servidor MCP para que Claude lea y envíe mensajes cuando tú se lo pidas |
+| 🤖 **Control con IA (MCP)** | Servidor MCP para que Claude lea, busque y envíe mensajes cuando tú se lo pidas |
 | ⚙️ **Ajustes** | Perfil, privacidad, notificaciones, atajos de teclado y más, con los mismos textos que el original |
 
 ## 🧱 Cómo está hecho
@@ -75,6 +83,9 @@ flowchart LR
 - **[eframe/egui](https://github.com/emilk/egui)**: la interfaz, dibujada con la GPU; los iconos son vectoriales.
 - **GStreamer**: videos, estados de video, fondo animado, micrófono y altavoz de las llamadas.
 - **rodio + opus-pure**: notas de voz 100% en Rust.
+- **Datos**: un archivo por chat en `<datos>/chats/` más un índice. Solo se reescribe lo que cambia, de forma atómica
+  (un corte de luz no daña nada) y con permisos solo para tu usuario.
+- **D-Bus** (Linux): bandeja y notificaciones con un cliente mínimo propio (`src/dbus.rs`), sin dependencias extra.
 
 ---
 
@@ -157,6 +168,9 @@ cargo build --release
 - La primera compilación tarda (la librería de WhatsApp es grande). Con poca RAM usa `cargo build --release -j 2`.
 - `parches/preparar.sh` baja la librería `whatsapp-rust` original de crates.io (comprobando su huella) y le aplica
   `parches/whatsapp-rust-0.8.0.patch`, que deja leer el código secreto de los chats restringidos del teléfono.
+- **Pruebas**: `cargo test --release`.
+- **Modo demo**: `WHATSAPP_DEMO=1 cargo run --release` abre la app con chats inventados, sin conectarse a WhatsApp ni
+  tocar tu sesión. Con `WHATSAPP_DEMO=5000` añade un chat de 5000 mensajes para medir el rendimiento.
 - GitHub Actions compila automáticamente Linux, Windows y macOS en cada cambio (`.github/workflows/compilar.yml`).
 
 ## 🤖 Control desde Claude (MCP)
@@ -167,7 +181,7 @@ Con la app abierta, Claude puede leer tus chats y enviar mensajes **solo cuando 
 claude mcp add whatsapp -- python3 "/ruta/a/rustwhatsapp/mcp/whatsapp_mcp.py"
 ```
 
-Herramientas: `whatsapp_listar_chats`, `whatsapp_leer_mensajes`, `whatsapp_buscar_contacto`,
+Herramientas: `whatsapp_listar_chats`, `whatsapp_leer_mensajes`, `whatsapp_buscar_mensajes`, `whatsapp_buscar_contacto`,
 `whatsapp_enviar_mensaje`, `whatsapp_enviar_archivo`, `whatsapp_reaccionar`, `whatsapp_marcar_leido`
 y `whatsapp_estado`. Más detalles en [`mcp/README.md`](mcp/README.md).
 

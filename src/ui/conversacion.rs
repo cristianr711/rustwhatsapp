@@ -16,9 +16,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
+use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
@@ -26,20 +28,24 @@ use egui::{
     Sense, Shape, Stroke, StrokeKind, TextureHandle, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
+use super::capas;
 use super::chats::{buscador, casilla, item, item_texto, pildora};
 use super::info_chat::{self, PanelDer};
 use super::{
     App, AZUL_VISTO, BURBUJA_MIA, BURBUJA_OTRO, CAMPO, CITA_FONDO, CITA_FONDO_MIA, DIVISOR, DOODLE, FONDO, FONDO_RIEL,
-    GRIS, GRIS_ICONO, HORA_BURBUJA, HOVER, ROJO, SelectorArchivos, TEXTO, VERDE, boton_icono, color_nombre, emojis,
-    etiqueta_dia, fuente, hora_corta, iconos, mismo_dia, mmss, negrita, pintar_linea, tamano, una_linea,
+    GRIS, GRIS_ICONO, HORA_BURBUJA, HOVER, ROJO, TEXTO, VERDE, boton_icono, color_nombre, emojis,
+    etiqueta_dia, fuente, hora_corta, iconos, mmss, negrita, pintar_linea, tamano, una_linea,
 };
 use crate::conexion::{AccionChat, Comando};
-use crate::estado::{Cita, Fase, Media, Mensaje, TipoMedia};
+use crate::estado::{Cita, Fase, Media, Mensaje, Mensajes, TipoMedia};
+use crate::formato::{self, Enlace, Estilo, Tramo};
 
 /// Firma común de los iconos vectoriales.
 type Icono = fn(&Painter, Pos2, f32, Color32);
 
 const ALTO_CABECERA: f32 = 64.0;
+/// Con menos ancho que esto, la conversación y el panel de información no caben juntos.
+const ANCHO_DOS_COLUMNAS: f32 = 640.0;
 const ALTO_PILDORA: f32 = 48.0;
 /// Alto extra de la píldora cuando se responde o se edita un mensaje.
 const ALTO_CITA_BARRA: f32 = 72.0;
@@ -47,14 +53,6 @@ const ALTO_CITA_BARRA: f32 = 72.0;
 const ALTO_BARRA_SELECCION: f32 = 62.0;
 /// Color del autor "Tú" en las citas.
 const AZUL_TU: Color32 = Color32::from_rgb(0x65, 0x8e, 0xff);
-/// Relleno de fotos/stickers mientras cargan.
-const RELLENO: Color32 = Color32::from_rgb(0x2a, 0x2c, 0x2c);
-/// Fondo del texto resaltado por la búsqueda en el chat.
-const RESALTADO: Color32 = Color32::from_rgb(0x6b, 0x5a, 0x10);
-/// Texto del aviso de cifrado (amarillo suave, como WhatsApp Web en tema oscuro).
-const AMARILLO_CIFRADO: Color32 = Color32::from_rgb(0xff, 0xd2, 0x79);
-/// Borde de los botones con contorno.
-const BORDE: Color32 = Color32::from_rgb(0x3b, 0x3d, 0x3d);
 /// Reacciones rápidas de la barra (el corazón lleva el selector de variación, como lo envía WhatsApp).
 pub(super) const REACCIONES_RAPIDAS: [&str; 6] = ["👍", "❤\u{fe0f}", "😂", "😮", "😢", "🙏"];
 /// Solo se pueden editar mensajes de los últimos 15 minutos.
@@ -110,7 +108,7 @@ pub fn accion_chat(app: &mut App, chat: &str, a: AccionChat) {
                     }
                 }
                 AccionChat::Fijar(v) => c.fijado = v,
-                AccionChat::Silenciar(v) => c.silenciado = v,
+                AccionChat::Silenciar(v) => c.silenciar(v),
                 AccionChat::Restringir(v) => {
                     c.bloqueado = v;
                     if v {
@@ -186,6 +184,11 @@ pub fn exportar_chat(app: &mut App, chat: &str) {
         Ok(()) => avisar(app, &format!("Chat exportado en {}", ruta.display())),
         Err(err) => avisar(app, &format!("No se pudo exportar el chat: {err}")),
     }
+}
+
+/// ¿Se acaba de pedir saltar a un mensaje?
+fn hay_salto(ctx: &egui::Context) -> bool {
+    leer::<Option<String>>(ctx, id_ir()).flatten().is_some()
 }
 
 /// Pide desplazarse hasta un mensaje del chat abierto (se resalta brevemente al llegar).
@@ -414,13 +417,24 @@ fn dejar_de_escribir(app: &App, ctx: &egui::Context) {
 // Datos copiados del estado (para no mantener el candado mientras se dibuja)
 // ---------------------------------------------------------------------------
 
-struct DatosChat {
+/// De qué depende [`DatosChat`]: mientras no cambie, se reutiliza el del cuadro anterior.
+#[derive(Clone, PartialEq)]
+pub(super) struct ClaveDatos {
+    id: String,
+    cambios: u64,
+    tema: u64,
+    recien: bool,
+    citando: Option<String>,
+}
+
+pub(super) struct DatosChat {
     id: String,
     nombre: String,
     yo: String,
     grupo: bool,
     conectado: bool,
-    mensajes: Vec<Mensaje>,
+    /// Copia instantánea (no duplica los mensajes: ver `compartido::Mensajes`).
+    mensajes: Mensajes,
     /// jid -> nombre (autores de citas, de mensajes de grupo sin `autor` y de reacciones).
     nombres: HashMap<String, String>,
     descargando: HashSet<String>,
@@ -442,6 +456,10 @@ struct DatosChat {
     estilo_propio: bool,
     /// Datos de la tarjeta de inicio del grupo (si ya llegó la info del grupo).
     inicio_grupo: Option<InicioGrupo>,
+    /// Mensajes fijados vigentes: (id, texto corto), el más nuevo al final.
+    fijados: Vec<(String, String)>,
+    /// Menciones que aparecen en los mensajes: número tal como viene ("57300…" o un LID) → (jid, nombre).
+    menciones: HashMap<String, (String, String)>,
 }
 
 /// Lo que muestra la tarjeta de inicio de un grupo.
@@ -454,12 +472,28 @@ struct InicioGrupo {
 }
 
 impl DatosChat {
-    fn leer(app: &App, ctx: &egui::Context, id: &str, segundos_abierto: f64) -> Self {
-        let estilo = info_chat::estilo_de(ctx, id);
-        // ¿Hay un estilo guardado para este chat distinto del predeterminado? (misma clave que info_chat).
-        let estilo_propio = ctx
-            .data(|dd| dd.get_temp::<info_chat::EstiloChat>(Id::new(("estilo_chat", id))))
-            .is_some_and(|x| x != info_chat::EstiloChat::default());
+    /// Los datos del chat, recalculados solo si algo cambió desde el cuadro anterior.
+    fn obtener(app: &mut App, id: &str, segundos_abierto: f64) -> Rc<Self> {
+        let clave = ClaveDatos {
+            id: id.to_string(),
+            cambios: app.estado.cambios(),
+            tema: app.tema_version,
+            recien: segundos_abierto < 6.0,
+            citando: app.respondiendo.as_ref().map(|c| c.autor_jid.clone()),
+        };
+        if let Some((k, d)) = &app.cache_chat {
+            if *k == clave {
+                return d.clone();
+            }
+        }
+        let d = Rc::new(Self::leer(app, id, segundos_abierto));
+        app.cache_chat = Some((clave, d.clone()));
+        d
+    }
+
+    fn leer(app: &App, id: &str, segundos_abierto: f64) -> Self {
+        let estilo = info_chat::estilo_de(app, id);
+        let estilo_propio = estilo != info_chat::EstiloChat::default();
         let fondo = if estilo_propio {
             estilo.fondo
         } else {
@@ -469,14 +503,18 @@ impl DatosChat {
                 _ => FONDO(),
             })
         };
-        let temporal = info_chat::temporal_de(ctx, id);
+        let temporal = info_chat::temporal_de(app, id);
         let e = app.estado.lock().unwrap();
         let chat = e.datos.chats.get(id);
         let mensajes = chat.map(|c| c.mensajes.clone()).unwrap_or_default();
         let (silenciado, restringido) = chat.map(|c| (c.silenciado, c.bloqueado)).unwrap_or((false, false));
         let grupo = id.ends_with("@g.us");
         let mut nombres: HashMap<String, String> = HashMap::new();
+        let mut menciones = HashMap::new();
         for m in &mensajes {
+            if m.texto.contains('@') {
+                buscar_menciones(&e, &m.texto, &mut menciones);
+            }
             if let Some(c) = &m.cita {
                 if !c.de_mi && !nombres.contains_key(&c.autor_jid) {
                     nombres.insert(c.autor_jid.clone(), e.nombre_de(&c.autor_jid));
@@ -533,6 +571,14 @@ impl DatosChat {
             None
         };
 
+        let ahora = ahora_unix();
+        let fijados = chat
+            .map(|c| c.mensajes_fijados.iter().filter(|f| f.hasta > ahora).filter_map(|f| c.mensajes.iter().rfind(|m| m.id == f.id && !m.eliminado)).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .iter()
+            .map(|m| (m.id.clone(), formato::plano(&m.resumen(), &|n| menciones.get(n).cloned())))
+            .collect();
+
         DatosChat {
             id: id.to_string(),
             nombre: e.nombre_de(id),
@@ -554,6 +600,8 @@ impl DatosChat {
             temporal,
             estilo_propio,
             inicio_grupo,
+            fijados,
+            menciones,
         }
     }
 
@@ -586,6 +634,28 @@ impl DatosChat {
     }
 }
 
+/// Apunta quién es cada "@número" de un texto (número de teléfono o LID).
+pub(super) fn buscar_menciones(e: &crate::estado::Estado, texto: &str, out: &mut HashMap<String, (String, String)>) {
+    for trozo in texto.split('@').skip(1) {
+        let n: String = trozo.chars().take_while(char::is_ascii_digit).collect();
+        if n.len() < 5 || out.contains_key(&n) {
+            continue;
+        }
+        let lid = format!("{n}@lid");
+        let jid = match e.datos.lid_a_pn.get(&lid) {
+            Some(pn) => pn.clone(),
+            None if e.datos.nombres.contains_key(&lid) => lid,
+            None => format!("{n}@s.whatsapp.net"),
+        };
+        // Un número que no es de nadie conocido se deja como está escrito.
+        let conocido = info_chat::mismo_usuario(&jid, &e.datos.yo) || e.datos.nombres.contains_key(&jid) || e.datos.chats.contains_key(&jid) || jid.ends_with("@lid");
+        if conocido {
+            let nombre = if info_chat::mismo_usuario(&jid, &e.datos.yo) && !e.datos.mi_nombre.is_empty() { e.datos.mi_nombre.clone() } else { e.nombre_de(&jid) };
+            out.insert(n, (jid, nombre));
+        }
+    }
+}
+
 fn oscurecer(c: Color32, f: f32) -> Color32 {
     Color32::from_rgb((c.r() as f32 * f) as u8, (c.g() as f32 * f) as u8, (c.b() as f32 * f) as u8)
 }
@@ -598,6 +668,10 @@ enum Accion {
     Reaccionar { id: String, emoji: String },
     AlternarSeleccion(String),
     Reenviar(String),
+    /// Pulsar un enlace, una mención o un teléfono del texto.
+    Enlace(Enlace),
+    /// Volver a enviar un mensaje que falló.
+    Reintentar(String),
 }
 
 // ---------------------------------------------------------------------------
@@ -616,8 +690,14 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         return;
     };
     let desde = al_abrir(app, &ctx, &id, ahora);
-    let d = DatosChat::leer(app, &ctx, &id, ahora - desde);
-    marcar_leidos(app, &ctx, &d);
+    if ahora - desde < 6.0 {
+        // El texto "haz clic aquí…" de la cabecera se quita solo.
+        ctx.request_repaint_after(Duration::from_secs_f64((6.05 - (ahora - desde)).max(0.05)));
+    }
+    let d = DatosChat::obtener(app, &id, ahora - desde);
+    let d = &*d;
+    marcar_leidos(app, &ctx, d);
+    recibir_archivos(app, &ctx, &id);
 
     // Presencia ("en línea", "últ. vez…") y datos del grupo.
     if let Some(j) = leer::<Option<String>>(&ctx, id_presencia()).flatten() {
@@ -630,14 +710,25 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         info_chat::pedir_info_grupo(app, &ctx, &id);
     }
 
-    // ¿Hay un diálogo modal abierto? (se queda con la tecla Esc).
-    let modal = confirmacion_pendiente(&ctx).is_some() || leer::<Option<Reenvio>>(&ctx, id_reenvio()).flatten().is_some();
-
     // Panel lateral derecho (info, buscar, estilo…).
     let todo = ui.max_rect();
     let panel_der = info_chat::panel_abierto(&ctx, &id);
     if panel_der != Some(PanelDer::Buscar) && app.buscar_en_chat.is_some() {
         app.buscar_en_chat = None;
+    }
+    // Ventana estrecha: no caben los dos, y el panel ocupa el sitio de la conversación (como en WhatsApp Web).
+    if let Some(p) = panel_der.clone().filter(|_| todo.width() < ANCHO_DOS_COLUMNAS) {
+        info_chat::panel(app, ui, todo, &id, &d.nombre, &d.mensajes, p);
+        dialogo_reenviar(app, &ctx);
+        dialogo_confirmacion(app, &ctx);
+        if capas::esc(&ctx, capas::CONVERSACION) {
+            info_chat::volver_panel(&ctx);
+        }
+        // Se pulsó un resultado de la búsqueda, un destacado…: hay que ver el mensaje.
+        if hay_salto(&ctx) {
+            info_chat::cerrar_panel(&ctx);
+        }
+        return;
     }
     let ancho_der = if panel_der.is_some() {
         (todo.width() * 0.42).clamp(300.0, 450.0).min((todo.width() - 300.0).max(260.0))
@@ -653,18 +744,21 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         ALTO_BARRA_SELECCION
     } else {
         let alto_cita = if app.respondiendo.is_some() || edicion.is_some() { ALTO_CITA_BARRA } else { 0.0 };
-        4.0 + ALTO_PILDORA + alto_cita + 10.0
+        let ancho_campo = total.width() - 24.0 - MARGEN_CAMPO_IZQ - MARGEN_CAMPO_DER;
+        4.0 + alto_caja(app, ui, ancho_campo) + alto_cita + 10.0
     };
     let r_cab = Rect::from_min_size(total.min, vec2(total.width(), ALTO_CABECERA));
+    let alto_fijado = if d.fijados.is_empty() { 0.0 } else { 44.0 };
+    let r_fijado = Rect::from_min_size(pos2(total.left(), r_cab.bottom()), vec2(total.width(), alto_fijado));
     let r_fondo = Rect::from_min_max(pos2(total.left(), r_cab.bottom()), total.max);
     let r_barra = Rect::from_min_max(pos2(total.left(), total.bottom() - alto_barra), total.max);
-    let r_msj = Rect::from_min_max(pos2(total.left(), r_cab.bottom()), pos2(total.right(), r_barra.top()));
+    let r_msj = Rect::from_min_max(pos2(total.left(), r_fijado.bottom()), pos2(total.right(), r_barra.top()));
 
     // Fondo (también detrás de la píldora de escribir): el estilo propio del chat o el del tema.
-    pintar_fondo(app, ui, r_fondo, &d);
+    pintar_fondo(app, ui, r_fondo, d);
 
     // Mensajes.
-    let al_final = lista_mensajes(app, ui, r_msj, &d, seleccion.as_ref());
+    let al_final = lista_mensajes(app, ui, r_msj, d, seleccion.as_ref());
 
     // Botón flotante "Desplazarse hasta el final".
     if !al_final {
@@ -677,8 +771,24 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         p.circle_filled(c + vec2(0.0, 2.0), 21.0, Color32::from_black_alpha(70));
         p.circle_filled(c, 21.0, if resp.hovered() { CAMPO() } else { BURBUJA_OTRO() });
         iconos::flecha_abajo(p, c, 22.0, GRIS_ICONO());
+        // Cuántos llegaron mientras se leía más arriba.
+        let nuevos = match &app.visto_abajo {
+            Some((c, visto)) if *c == id => d.mensajes.iter().rev().take_while(|m| m.id != *visto).filter(|m| !m.de_mi).count(),
+            _ => 0,
+        };
+        if nuevos > 0 {
+            let t = if nuevos > 99 { "99+".to_string() } else { nuevos.to_string() };
+            let cb = c + vec2(0.0, -20.0);
+            let g = p.layout_no_wrap(t, negrita(11.0), super::SOBRE_ACENTO());
+            p.rect_filled(Rect::from_center_size(cb, vec2((g.size().x + 10.0).max(19.0), 19.0)), 9.5, VERDE());
+            p.galley(cb - g.size() / 2.0, g, super::SOBRE_ACENTO());
+        }
         if resp.clicked() {
             app.ir_al_final = true;
+        }
+    } else if let Some(m) = d.mensajes.last() {
+        if !matches!(&app.visto_abajo, Some((c, v)) if *c == id && *v == m.id) {
+            app.visto_abajo = Some((id.clone(), m.id.clone()));
         }
     }
 
@@ -687,14 +797,17 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         Some(ids) => {
             app.menu_adjuntar = false;
             app.panel_emojis = false;
-            barra_seleccion(app, ui, r_barra, &d, ids);
+            barra_seleccion(app, ui, r_barra, d, ids);
             None
         }
-        None => Some(barra_escribir(app, ui, r_barra, &d, edicion.as_ref())),
+        None => Some(barra_escribir(app, ui, r_barra, d, edicion.as_ref())),
     };
 
-    // Cabecera (encima de la lista).
-    cabecera(app, ui, r_cab, &d, panel_der.as_ref());
+    // Mensaje fijado (debajo de la cabecera) y cabecera, encima de la lista.
+    if !d.fijados.is_empty() {
+        banda_fijado(app, ui, r_fijado, d);
+    }
+    cabecera(app, ui, r_cab, d, panel_der.as_ref());
 
     // Panel derecho.
     if let Some(p) = panel_der.clone() {
@@ -705,19 +818,28 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
     // Capas flotantes.
     if let Some((pildora_r, r_clip, r_emoji)) = capas {
         if app.menu_adjuntar {
-            menu_adjuntar(app, &ctx, pos2(r_clip.center().x, pildora_r.top() - 4.0), r_clip, &d);
+            menu_adjuntar(app, &ctx, pos2(r_clip.center().x, pildora_r.top() - 4.0), r_clip, d);
         }
         if app.panel_emojis {
-            panel_emojis(app, &ctx, pos2(r_emoji.center().x, pildora_r.top() - 12.0), pildora_r, &d);
+            panel_emojis(app, &ctx, pos2(r_emoji.center().x, pildora_r.top() - 12.0), pildora_r, d);
         }
     }
-    menu_mensaje(app, &ctx, &d);
+    menu_mensaje(app, &ctx, d);
     dialogo_reenviar(app, &ctx);
     dialogo_confirmacion(app, &ctx);
 
-    // Esc cierra lo que esté abierto (si no hay visor, diálogo ni menú de egui encima).
-    let esc = ctx.input(|i| i.key_pressed(Key::Escape));
-    if esc && !modal && app.visor.is_none() && !egui::Popup::is_any_open(&ctx) {
+    // Esc cierra una cosa cada vez, empezando por la de más arriba.
+    let hay_algo = crate::grabadora::grabando()
+        || leer::<Option<MenuMsg>>(&ctx, id_menu_msg()).flatten().is_some()
+        || app.panel_emojis
+        || app.menu_adjuntar
+        || edicion.is_some()
+        || app.respondiendo.is_some()
+        || seleccion.is_some()
+        || panel_der.is_some();
+    if hay_algo && capas::esc(&ctx, capas::CONVERSACION) {
+        // egui quita el foco con Esc: se devuelve al cuadro de mensaje para seguir escribiendo.
+        ctx.memory_mut(|m| m.request_focus(Id::new("entrada_mensaje")));
         if crate::grabadora::grabando() {
             crate::grabadora::cancelar();
         } else if leer::<Option<MenuMsg>>(&ctx, id_menu_msg()).flatten().is_some() {
@@ -733,9 +855,39 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         } else if seleccion.is_some() {
             salir_seleccion(&ctx);
         } else if panel_der.is_some() {
-            info_chat::cerrar_panel(&ctx);
-            app.buscar_en_chat = None;
+            // De un subpanel ("Archivos", "Cifrado"…) se vuelve al anterior.
+            info_chat::volver_panel(&ctx);
         }
+    }
+}
+
+/// Banda con el mensaje fijado: pulsarla lleva al mensaje (con varios, va pasando de uno a otro).
+fn banda_fijado(app: &mut App, ui: &mut Ui, r: Rect, d: &DatosChat) {
+    let clave = Id::new(("fijado_actual", &d.id));
+    let n = d.fijados.len();
+    // Se empieza por el más nuevo.
+    let k = ui.ctx().data(|x| x.get_temp::<usize>(clave)).unwrap_or(0) % n;
+    let (id, texto) = &d.fijados[n - 1 - k];
+    let resp = ui.interact(r, ui.id().with("banda_fijado"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = ui.painter().clone();
+    p.rect_filled(r, 0.0, if resp.hovered() { HOVER() } else { FONDO_RIEL() });
+    p.hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, DIVISOR()));
+    // Rayitas a la izquierda: cuántos hay y cuál se ve.
+    for i in 0..n {
+        let h = (r.height() - 14.0) / n as f32;
+        let y = r.top() + 7.0 + i as f32 * h;
+        p.rect_filled(Rect::from_min_size(pos2(r.left() + 10.0, y + 1.0), vec2(3.0, h - 2.0)), 1.5, if i == n - 1 - k { VERDE() } else { CAMPO() });
+    }
+    iconos::fijar(&p, pos2(r.left() + 32.0, r.center().y), 17.0, GRIS_ICONO());
+    pintar_linea(ui, pos2(r.left() + 52.0, r.center().y - 9.5), texto, fuente(14.0), TEXTO(), r.width() - 110.0);
+    let x = boton_icono(ui, pos2(r.right() - 26.0, r.center().y), 15.0, "desfijar", |p, c, col| iconos::cerrar(p, c, 17.0, col)).on_hover_text("Desfijar para todos");
+    if x.clicked() {
+        if let Some(m) = d.buscar(id) {
+            app.enviar(Comando::FijarMensaje { chat: d.id.clone(), id: id.clone(), autor_jid: m.autor_jid.clone(), de_mi: m.de_mi, segundos: 0 });
+        }
+    } else if resp.clicked() {
+        ir_a_mensaje(ui.ctx(), id);
+        ui.ctx().data_mut(|x| x.insert_temp(clave, (k + 1) % n));
     }
 }
 
@@ -805,6 +957,9 @@ fn al_abrir(app: &mut App, ctx: &egui::Context, id: &str, ahora: f64) -> f64 {
     dejar_de_escribir(app, ctx);
     terminar_edicion(app, ctx);
     crate::grabadora::cancelar();
+    cambiar_borrador(app, Some(id));
+    app.alturas = Alturas::default();
+    ctx.memory_mut(|mem| mem.request_focus(Id::new("entrada_mensaje")));
     guardar(ctx, id_ultimo_chat(), (id.to_string(), ahora));
     cerrar_menu_msg(ctx);
     salir_seleccion(ctx);
@@ -819,6 +974,8 @@ fn cerrar_chat(app: &mut App, ctx: &egui::Context) {
     crate::grabadora::cancelar();
     dejar_de_escribir(app, ctx);
     terminar_edicion(app, ctx);
+    cambiar_borrador(app, None);
+    app.divisor = None;
     app.estado.lock().unwrap().abierto = None;
     app.respondiendo = None;
     app.buscar_en_chat = None;
@@ -828,6 +985,47 @@ fn cerrar_chat(app: &mut App, ctx: &egui::Context) {
     salir_seleccion(ctx);
     cerrar_menu_msg(ctx);
     guardar(ctx, id_ultimo_chat(), (String::new(), 0.0_f64));
+}
+
+/// Guarda lo escrito como borrador del chat al que pertenece y recupera el del chat `nuevo`.
+pub(super) fn cambiar_borrador(app: &mut App, nuevo: Option<&str>) {
+    let mut e = app.estado.lock().unwrap();
+    if let Some(viejo) = app.entrada_de.take() {
+        let texto = if app.entrada.trim().is_empty() { String::new() } else { app.entrada.clone() };
+        if e.datos.chats.get(&viejo).is_some_and(|c| c.borrador != texto) {
+            e.chat_mut(&viejo).borrador = texto;
+        }
+    }
+    app.entrada = nuevo.and_then(|n| e.datos.chats.get(n)).map(|c| c.borrador.clone()).unwrap_or_default();
+    app.entrada_de = nuevo.map(str::to_string);
+}
+
+/// Archivos soltados sobre la ventana o una imagen pegada con Ctrl+V: abre la confirmación de envío.
+fn recibir_archivos(app: &mut App, ctx: &egui::Context, chat: &str) {
+    let (rutas, encima, imagen) = ctx.input(|i| {
+        let rutas: Vec<PathBuf> = i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect();
+        let imagen = i.events.iter().find_map(|e| match e {
+            egui::Event::PasteImage(img) => Some(img.clone()),
+            _ => None,
+        });
+        (rutas, !i.raw.hovered_files.is_empty(), imagen)
+    });
+    if encima {
+        let r = ctx.content_rect();
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("soltar_archivos")));
+        p.rect_filled(r, 0.0, Color32::from_black_alpha(170));
+        p.rect_stroke(r.shrink(24.0), 18.0, Stroke::new(2.0, VERDE()), StrokeKind::Inside);
+        iconos::documento(&p, r.center() - vec2(0.0, 34.0), 54.0, VERDE());
+        p.text(r.center() + vec2(0.0, 24.0), Align2::CENTER_CENTER, "Suelta aquí los archivos para enviarlos", negrita(19.0), Color32::WHITE);
+    }
+    if !rutas.is_empty() {
+        super::adjuntar::confirmar_rutas(chat, rutas);
+    }
+    if let Some(img) = imagen {
+        if let Err(err) = super::adjuntar::confirmar_imagen(chat, &img) {
+            avisar(app, &err);
+        }
+    }
 }
 
 /// Pantalla sin chat abierto (como WhatsApp Web 2025).
@@ -900,6 +1098,9 @@ fn marcar_leidos(app: &mut App, ctx: &egui::Context, d: &DatosChat) {
     for (i, _) in &nuevos {
         app.leidos_enviados.insert(i.clone());
     }
+    if let Some(c) = app.estado.lock().unwrap().datos.chats.get_mut(&d.id) {
+        c.no_leidos = 0;
+    }
     app.enviar(Comando::MarcarLeido { chat: d.id.clone(), mensajes: nuevos });
 }
 
@@ -908,12 +1109,14 @@ fn marcar_leidos(app: &mut App, ctx: &egui::Context, d: &DatosChat) {
 // ---------------------------------------------------------------------------
 
 /// Opciones del menú ⋮ de la cabecera.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum OpCabecera {
     Info,
     Buscar,
     Seleccionar,
-    Silenciar(bool),
+    Silenciar(i64),
+    /// Meter o sacar el chat de una lista: (id, dentro).
+    EnLista(String, bool),
     Temporales,
     Restringir(bool),
     Estilo,
@@ -1016,11 +1219,11 @@ fn cabecera(app: &mut App, ui: &mut Ui, r: Rect, d: &DatosChat, panel: Option<&P
     let mut op: Option<OpCabecera> = None;
     let mut abierto_ahora = false;
     if let Some(rm) = resp_menu {
-        let favorito = super::chats::favoritos(&ctx).contains(&d.id);
+        let favorito = super::chats::favoritos(app).contains(&d.id);
         abierto_ahora = egui::Popup::menu(&rm)
             .align(egui::RectAlign::BOTTOM_END)
             .show(|ui| {
-                op = menu_cabecera(ui, d, favorito);
+                op = menu_cabecera(ui, d, favorito, &super::listas::de_chat(app, &d.id));
             })
             .is_some();
     }
@@ -1031,7 +1234,7 @@ fn cabecera(app: &mut App, ui: &mut Ui, r: Rect, d: &DatosChat, panel: Option<&P
 }
 
 /// Abre el panel "Buscar mensajes" con el foco en el campo.
-fn abrir_busqueda(app: &mut App, ctx: &egui::Context, chat: &str) {
+pub(super) fn abrir_busqueda(app: &mut App, ctx: &egui::Context, chat: &str) {
     info_chat::abrir_panel(ctx, chat, PanelDer::Buscar);
     app.buscar_en_chat = Some(String::new());
     ctx.memory_mut(|mem| mem.request_focus(Id::new("buscar_en_chat")));
@@ -1047,7 +1250,7 @@ fn opcion_menu(ui: &mut Ui, ico: Icono, texto: &str) -> bool {
 }
 
 /// Contenido del menú ⋮ (opciones exactas de WhatsApp Web para chat individual y grupo).
-fn menu_cabecera(ui: &mut Ui, d: &DatosChat, favorito: bool) -> Option<OpCabecera> {
+fn menu_cabecera(ui: &mut Ui, d: &DatosChat, favorito: bool, listas: &[(String, String, bool)]) -> Option<OpCabecera> {
     let mut op: Option<OpCabecera> = None;
     if d.grupo {
         if opcion_menu(ui, iconos::agregar_contacto, "Añadir miembro") {
@@ -1069,14 +1272,13 @@ fn menu_cabecera(ui: &mut Ui, d: &DatosChat, favorito: bool) -> Option<OpCabecer
     // Silenciar notificaciones ▸
     if d.silenciado {
         if opcion_menu(ui, iconos::campana, "Desactivar silencio de notificaciones") {
-            op = Some(OpCabecera::Silenciar(false));
+            op = Some(OpCabecera::Silenciar(0));
         }
     } else {
         submenu(ui, iconos::silenciado, "Silenciar notificaciones", |ui| {
-            // La duración no viaja al servidor (AccionChat::Silenciar(bool)).
-            for t in ["8 horas", "1 semana", "Siempre"] {
+            for (t, hasta) in super::chats::opciones_silencio() {
                 if item_texto(ui, t, TEXTO()).clicked() {
-                    op = Some(OpCabecera::Silenciar(true));
+                    op = Some(OpCabecera::Silenciar(hasta));
                     ui.close();
                 }
             }
@@ -1100,6 +1302,12 @@ fn menu_cabecera(ui: &mut Ui, d: &DatosChat, favorito: bool) -> Option<OpCabecer
 
     // Añadir a la lista ▸
     submenu(ui, info_chat::ico_lista, "Añadir a la lista", |ui| {
+        for (id, nombre, dentro) in listas {
+            if item_texto(ui, &if *dentro { format!("✓ {nombre}") } else { nombre.clone() }, TEXTO()).clicked() {
+                op = Some(OpCabecera::EnLista(id.clone(), !dentro));
+                ui.close();
+            }
+        }
         if item_texto(ui, "+ Nueva lista", VERDE()).clicked() {
             op = Some(OpCabecera::NuevaLista);
             ui.close();
@@ -1176,22 +1384,18 @@ fn aplicar_op_cabecera(app: &mut App, ctx: &egui::Context, d: &DatosChat, op: Op
         OpCabecera::Restringir(v) => accion_chat(app, chat, AccionChat::Restringir(v)),
         OpCabecera::Estilo => info_chat::abrir_panel(ctx, chat, PanelDer::Estilo),
         OpCabecera::Favorito(v) => {
-            // Mismo almacén que la lista de chats (filtro "Favoritos").
-            let mut f = super::chats::favoritos(ctx);
-            if v {
-                f.insert(chat.to_string());
-            } else {
-                f.remove(chat);
-            }
-            super::chats::guardar(ctx, "chats-favoritos", f);
+            super::chats::poner_favorito(app, chat, v);
             avisar(app, if v { "Se añadió a Favoritos" } else { "Se quitó de Favoritos" });
         }
-        OpCabecera::NuevaLista => avisar(app, "Las listas todavía no están disponibles en este cliente"),
+        OpCabecera::NuevaLista => super::listas::nueva(&[chat.to_string()]),
+        OpCabecera::EnLista(id, dentro) => super::listas::alternar(app, &id, chat, dentro),
         OpCabecera::Exportar => exportar_chat(app, chat),
         OpCabecera::Cerrar => cerrar_chat(app, ctx),
-        OpCabecera::EnlaceLlamada | OpCabecera::LlamadaGrupo => {
-            avisar(app, "Las llamadas no están disponibles en este cliente")
+        OpCabecera::EnlaceLlamada => {
+            avisar(app, "Creando el enlace de llamada…");
+            app.enviar(Comando::EnlaceLlamada { video: true });
         }
+        OpCabecera::LlamadaGrupo => avisar(app, "Las llamadas de grupo todavía no están disponibles en este cliente"),
         OpCabecera::Reportar => avisar(app, "Reportar no está disponible en este cliente"),
         OpCabecera::Bloquear(v) => pedir_confirmacion(
             ctx,
@@ -1199,7 +1403,7 @@ fn aplicar_op_cabecera(app: &mut App, ctx: &egui::Context, d: &DatosChat, op: Op
         ),
         OpCabecera::Vaciar => pedir_confirmacion(ctx, Confirmacion::Vaciar { chat: chat.to_string() }),
         OpCabecera::Eliminar => pedir_confirmacion(ctx, Confirmacion::EliminarChat { chat: chat.to_string() }),
-        OpCabecera::AnadirMiembro => avisar(app, "Añadir miembros todavía no está disponible en este cliente"),
+        OpCabecera::AnadirMiembro => super::grupos::anadir_miembros(chat),
         OpCabecera::SalirGrupo => {
             pedir_confirmacion(ctx, Confirmacion::SalirGrupo { jid: chat.to_string(), nombre: d.nombre.clone() })
         }
@@ -1209,6 +1413,133 @@ fn aplicar_op_cabecera(app: &mut App, ctx: &egui::Context, d: &DatosChat, op: Op
 // ---------------------------------------------------------------------------
 // Lista de mensajes
 // ---------------------------------------------------------------------------
+
+/// Alturas ya medidas de los mensajes del chat abierto. Con esto solo se dibuja (y se mide) lo que
+/// se ve: un chat con miles de mensajes cuesta lo mismo por cuadro que uno con veinte.
+#[derive(Default)]
+pub(super) struct Alturas {
+    chat: String,
+    /// Ancho de burbuja y versión del tema con los que se midió.
+    con: (u32, u64),
+    rev: u64,
+    filas: Vec<FilaMedida>,
+    /// Alto de lo que va antes del primer mensaje (botón, tarjeta del grupo, avisos).
+    cabecera: f32,
+    /// Desplazamiento de la lista en el cuadro anterior.
+    desplazado: f32,
+    /// Lo que cambió de alto por encima de lo visible: se compensa para que la lista no salte.
+    ajuste: f32,
+}
+
+#[derive(Clone, Copy)]
+struct FilaMedida {
+    id: u64,
+    /// Resumen de lo que influye en el alto; si cambia, hay que medir otra vez.
+    huella: u64,
+    alto: Option<f32>,
+    /// Primer mensaje de una racha del mismo autor (lleva colita y más separación).
+    primero: bool,
+    /// Primer mensaje de un día (lleva la pastilla con la fecha encima).
+    nuevo_dia: bool,
+}
+
+/// Alto de la pastilla de día con sus márgenes.
+const ALTO_DIA: f32 = 12.0 + 26.0 + 4.0;
+/// Alto de la línea "N mensajes no leídos".
+const ALTO_DIVISOR: f32 = 44.0;
+
+impl FilaMedida {
+    /// Espacio por encima de la burbuja.
+    fn antes(&self) -> f32 {
+        (if self.nuevo_dia { ALTO_DIA } else { 0.0 }) + if self.primero { 10.0 } else { 2.0 }
+    }
+}
+
+fn huella_alto(m: &Mensaje, primero: bool) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    (&m.texto, primero, m.eliminado, m.editado, m.destacado, m.fallido, m.reenviado, m.reacciones.is_empty()).hash(&mut h);
+    if let Some(x) = &m.media {
+        (x.tipo as u8, x.ancho, x.alto, x.segundos, x.miniatura).hash(&mut h);
+    }
+    if let Some(c) = &m.cita {
+        (&c.texto, c.media.map(|t| t as u8)).hash(&mut h);
+    }
+    if let Some(l) = &m.enlace {
+        (&l.titulo, &l.descripcion, l.miniatura, l.hq.is_some()).hash(&mut h);
+    }
+    if let Some(e) = &m.encuesta {
+        (&e.pregunta, &e.opciones).hash(&mut h);
+    }
+    if let Some(e) = &m.evento {
+        (&e.nombre, &e.descripcion, e.inicio, &e.ubicacion, &e.enlace_llamada, e.cancelado).hash(&mut h);
+    }
+    h.finish()
+}
+
+impl Alturas {
+    /// Alinea las medidas con los mensajes actuales, conservando las que siguen valiendo.
+    fn actualizar(&mut self, d: &DatosChat, max_b: f32, tema: u64) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let con = (max_b.round() as u32, tema);
+        if self.chat != d.id || self.con != con {
+            let mismo = self.chat == d.id;
+            *self = Alturas { chat: d.id.clone(), con, cabecera: if mismo { self.cabecera } else { 0.0 }, desplazado: self.desplazado, ..Default::default() };
+        } else if self.rev == d.mensajes.rev() {
+            return;
+        }
+        self.rev = d.mensajes.rev();
+        let viejas: HashMap<u64, FilaMedida> = self.filas.iter().map(|f| (f.id, *f)).collect();
+        let ancla = self.filas.first().map(|f| f.id);
+        let mut nuevas = Vec::with_capacity(d.mensajes.len());
+        let mut previo: Option<(&Mensaje, i32)> = None;
+        let mut agregado_arriba = 0.0;
+        let mut antes_del_ancla = ancla.is_some();
+        for m in &d.mensajes {
+            let dia = super::fecha_local(m.ts).map(|t| chrono::Datelike::num_days_from_ce(&t)).unwrap_or(0);
+            let nuevo_dia = m.ts > 0 && previo.is_none_or(|(_, x)| x != dia);
+            let primero = nuevo_dia || previo.is_none_or(|(p, _)| p.de_mi != m.de_mi || p.autor_jid != m.autor_jid);
+            let mut h = DefaultHasher::new();
+            m.id.hash(&mut h);
+            if m.id.is_empty() {
+                (m.ts, &m.texto).hash(&mut h);
+            }
+            let id = h.finish();
+            let huella = huella_alto(m, primero);
+            let alto = viejas.get(&id).filter(|f| f.huella == huella).and_then(|f| f.alto);
+            let f = FilaMedida { id, huella, alto, primero, nuevo_dia };
+            if ancla == Some(id) {
+                antes_del_ancla = false;
+            }
+            if antes_del_ancla {
+                agregado_arriba += f.antes() + alto.unwrap_or_else(|| estimar(m, max_b));
+            }
+            nuevas.push(f);
+            previo = Some((m, dia));
+        }
+        // Llegaron mensajes más viejos: se sigue viendo lo mismo que antes.
+        if ancla.is_some() && !antes_del_ancla {
+            self.ajuste += agregado_arriba;
+        }
+        self.filas = nuevas;
+    }
+
+    fn alto(&self, i: usize, m: &Mensaje, max_b: f32) -> f32 {
+        self.filas[i].alto.unwrap_or_else(|| estimar(m, max_b))
+    }
+}
+
+/// Alto aproximado de un mensaje sin medirlo (se corrige en cuanto se mide de verdad).
+fn estimar(m: &Mensaje, max_b: f32) -> f32 {
+    let lineas = m.texto.split('\n').map(|l| 1.0 + (l.chars().count() as f32 * 7.6 / (max_b - 17.0).max(80.0)).floor()).sum::<f32>();
+    let media = match m.media.as_ref().map(|x| x.tipo) {
+        Some(TipoMedia::Imagen | TipoMedia::Video) => 240.0,
+        Some(TipoMedia::Sticker) => 150.0,
+        Some(_) => 50.0,
+        None => 0.0,
+    };
+    14.0 + lineas * 20.0 + media + if m.cita.is_some() { 60.0 } else { 0.0 } + if m.reacciones.is_empty() { 0.0 } else { 20.0 }
+}
 
 /// Lo que necesita cada mensaje al dibujarse.
 struct Pinta<'a> {
@@ -1236,7 +1567,7 @@ fn lista_mensajes(app: &mut App, ui: &mut Ui, r: Rect, d: &DatosChat, sel: Optio
     let ahora = ctx.input(|i| i.time);
     let mut v = Pinta {
         d,
-        busqueda: app.buscar_en_chat.as_deref().map(|q| q.trim().to_lowercase()).unwrap_or_default(),
+        busqueda: app.buscar_en_chat.as_deref().map(|q| q.trim().to_string()).unwrap_or_default(),
         sel: sel.cloned(),
         ir: leer::<Option<String>>(&ctx, id_ir()).flatten(),
         ir_hecho: false,
@@ -1247,14 +1578,36 @@ fn lista_mensajes(app: &mut App, ui: &mut Ui, r: Rect, d: &DatosChat, sel: Optio
         max_b: 240.0,
         acciones: Vec::new(),
     };
+    // Medidas (el ancho útil descuenta la barra de desplazamiento flotante, que no ocupa sitio).
+    let ancho = r.width();
+    v.lado = (ancho * 0.06).clamp(24.0, 90.0);
+    let util = (ancho - 2.0 * v.lado).max(120.0);
+    v.max_b = (util * 0.65).max(240.0).min(util);
+    let mut alturas = std::mem::take(&mut app.alturas);
+    let recien_abierto = alturas.chat != d.id;
+    alturas.actualizar(d, v.max_b, app.tema_version);
 
-    let mut hijo = ui.new_child(UiBuilder::new().id_salt(("lista_mensajes", &d.id)).max_rect(r));
-    let area = egui::ScrollArea::vertical()
-        .id_salt(("mensajes", &d.id))
-        .stick_to_bottom(true)
-        .auto_shrink([false, false]);
     // Bajar al último mensaje (al abrir el chat, al enviar o con el botón ⌄).
     let bajar = std::mem::take(&mut app.ir_al_final);
+    let id_hasta = Id::new(("bajar_hasta", &d.id));
+    let divisor = app.divisor.clone().filter(|x| x.0 == d.id);
+    // Con mensajes sin leer, el chat se abre en la línea "N mensajes no leídos".
+    let i_divisor = divisor.as_ref().and_then(|x| d.mensajes.iter().position(|m| m.id == x.1));
+
+    let mut hijo = ui.new_child(UiBuilder::new().id_salt(("lista_mensajes", &d.id)).max_rect(r));
+    let mut area = egui::ScrollArea::vertical().id_salt(("mensajes", &d.id)).stick_to_bottom(true).auto_shrink([false, false]);
+    if bajar && recien_abierto {
+        // Primer cuadro del chat: directo a su sitio, sin pasar por el principio de la conversación.
+        let alto_de = |hasta: usize| -> f32 {
+            d.mensajes.iter().take(hasta).enumerate().map(|(i, m)| alturas.filas[i].antes() + alturas.alto(i, m, v.max_b)).sum()
+        };
+        let total = alto_de(d.mensajes.len()) + 160.0 - r.height();
+        let destino = i_divisor.map(|i| alto_de(i) + 100.0).unwrap_or(f32::INFINITY).min(total).max(0.0);
+        area = area.vertical_scroll_offset(destino);
+    } else if alturas.ajuste.abs() > 0.5 {
+        area = area.vertical_scroll_offset((alturas.desplazado + alturas.ajuste).max(0.0));
+    }
+    alturas.ajuste = 0.0;
 
     // Pastilla de día "pegada" arriba (la del día que se está viendo).
     let mut dia_fijo: Option<i64> = None;
@@ -1263,10 +1616,9 @@ fn lista_mensajes(app: &mut App, ui: &mut Ui, r: Rect, d: &DatosChat, sel: Optio
     let salida = area.show(&mut hijo, |ui| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let ancho = ui.available_width();
-        v.lado = (ancho * 0.06).clamp(24.0, 90.0);
-        let util = (ancho - 2.0 * v.lado).max(120.0);
-        v.max_b = (util * 0.65).max(240.0).min(util);
-        let arriba = ui.clip_rect().top();
+        let vista = ui.clip_rect();
+        let arriba = vista.top();
+        let y_inicial = ui.cursor().min.y;
         ui.add_space(8.0);
 
         // Botón para pedir al teléfono mensajes más antiguos.
@@ -1281,6 +1633,7 @@ fn lista_mensajes(app: &mut App, ui: &mut Ui, r: Rect, d: &DatosChat, sel: Optio
             ui.painter().rect_filled(rb, 14.0, if resp.hovered() { HOVER() } else { FONDO_RIEL() });
             ui.painter().galley(pos2(rb.center().x - g.size().x / 2.0, rb.center().y - g.size().y / 2.0), g, GRIS());
             if resp.clicked() {
+                app.estado.lock().unwrap().chat_mut(&d.id).ampliar_limite(1000);
                 app.enviar(Comando::Historial { chat: d.id.clone(), anteriores: true });
                 avisar(app, "Pidiendo mensajes anteriores a tu teléfono…");
             }
@@ -1298,7 +1651,7 @@ fn lista_mensajes(app: &mut App, ui: &mut Ui, r: Rect, d: &DatosChat, sel: Optio
         } else {
             "Tus mensajes personales están cifrados de extremo a extremo"
         };
-        let cifrado = aviso_sistema(ui, ancho, texto_cifrado, AMARILLO_CIFRADO, true, "aviso_cifrado");
+        let cifrado = aviso_sistema(ui, ancho, texto_cifrado, super::AVISO_CIFRADO(), true, "aviso_cifrado");
         if cifrado.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             let _ = open::that_detached(URL_CIFRADO);
         }
@@ -1315,64 +1668,128 @@ fn lista_mensajes(app: &mut App, ui: &mut Ui, r: Rect, d: &DatosChat, sel: Optio
             ui.add_space(4.0);
             let _ = aviso_sistema(ui, ancho, &t, GRIS(), false, "aviso_temporal");
         }
+        alturas.cabecera = ui.cursor().min.y - y_inicial;
 
-        let mut previo: Option<&Mensaje> = None;
+        // Solo se dibuja lo visible (con un margen); el resto es espacio vacío del alto ya medido.
+        const MARGEN: f32 = 250.0;
+        let mut y = ui.cursor().min.y;
+        let mut salto = 0.0;
+        let mut y_divisor = None;
         for (i, m) in d.mensajes.iter().enumerate() {
-            if m.ts > 0 && previo.is_none_or(|p| !mismo_dia(p.ts, m.ts)) {
+            let f = alturas.filas[i];
+            let con_divisor = i_divisor == Some(i);
+            let antes = f.antes() + if con_divisor { ALTO_DIVISOR } else { 0.0 };
+            let alto = alturas.alto(i, m, v.max_b);
+            if con_divisor {
+                y_divisor = Some(y);
+            }
+            if f.nuevo_dia && y + 12.0 < arriba + 8.0 {
+                dia_fijo = Some(m.ts);
+            }
+            let buscado = !v.ir_hecho && v.ir.as_deref() == Some(m.id.as_str());
+            if y + antes + alto < vista.top() - MARGEN || y > vista.bottom() + MARGEN {
+                if buscado {
+                    ui.scroll_to_rect(Rect::from_min_size(pos2(vista.left(), y + antes), vec2(ancho, alto)), Some(Align::Center));
+                    v.ir_hecho = true;
+                }
+                salto += antes + alto;
+                y += antes + alto;
+                continue;
+            }
+            if salto > 0.0 {
+                ui.add_space(salto);
+                salto = 0.0;
+            }
+            if f.nuevo_dia {
                 ui.add_space(12.0);
                 let (fila, _) = ui.allocate_exact_size(vec2(ancho, 26.0), Sense::hover());
-                if fila.top() < arriba + 8.0 {
-                    dia_fijo = Some(m.ts);
-                } else {
+                if fila.top() >= arriba + 8.0 {
                     primera_pastilla_visible = primera_pastilla_visible.min(fila.top());
                     if ui.is_rect_visible(fila) {
                         pastilla(ui, fila.center(), &etiqueta_dia(m.ts));
                     }
                 }
                 ui.add_space(4.0);
-                previo = None;
             }
-            let primero = previo.is_none_or(|p| p.de_mi != m.de_mi || p.autor_jid != m.autor_jid);
-            ui.add_space(if primero { 10.0 } else { 2.0 });
-            mensaje(app, ui, m, i, primero, &mut v);
-            previo = Some(m);
+            if con_divisor {
+                let n = divisor.as_ref().map(|x| x.2).unwrap_or(1);
+                let (fila, _) = ui.allocate_exact_size(vec2(ancho, ALTO_DIVISOR), Sense::hover());
+                let banda = Rect::from_center_size(fila.center(), vec2(ancho, 30.0));
+                ui.painter().rect_filled(banda, 0.0, Color32::from_black_alpha(70));
+                pastilla(ui, fila.center(), &if n == 1 { "1 mensaje no leído".to_string() } else { format!("{n} mensajes no leídos") });
+            }
+            ui.add_space(if f.primero { 10.0 } else { 2.0 });
+            let real = mensaje(app, ui, m, i, f.primero, &mut v);
+            if y + antes + alto < vista.top() {
+                alturas.ajuste += real - alto;
+            }
+            alturas.filas[i].alto = Some(real);
+            y = ui.cursor().min.y;
+        }
+        if salto > 0.0 {
+            ui.add_space(salto);
         }
         ui.add_space(14.0);
-        // La animación del desplazamiento necesita algunos cuadros más de redibujado.
-        let id_rep = Id::new("repintar_bajar");
-        let mut pendientes: u8 = ui.ctx().data(|m| m.get_temp(id_rep).unwrap_or(0));
-        // (Si se pidió ir a un mensaje concreto, eso tiene prioridad sobre bajar al final.)
-        // Al bajar seguimos "pegados" al final ~1,5 s: las fotos y stickers que terminan de
-        // cargar cambian la altura y, si no, el chat queda a medias. Se cancela si el
-        // usuario mueve la rueda.
-        let id_hasta = Id::new(("bajar_hasta", &d.id));
+
+        // Lo que falta por medir se mide por partes, unos milisegundos por cuadro, de abajo arriba.
+        let t0 = Instant::now();
+        let faltan: Vec<usize> = (0..alturas.filas.len()).rev().filter(|&i| alturas.filas[i].alto.is_none()).collect();
+        if !faltan.is_empty() {
+            let tope = alturas.filas.iter().enumerate().scan(vista.top().min(y_inicial) + alturas.cabecera, |y, (i, f)| {
+                *y += f.antes() + alturas.alto(i, &d.mensajes[i], v.max_b);
+                Some(*y)
+            });
+            let fondos: Vec<f32> = tope.collect();
+            for i in faltan {
+                let m = &d.mensajes[i];
+                let real = alto_de_mensaje(app, ui, m, d, alturas.filas[i].primero, v.max_b).2;
+                if fondos[i] < vista.top() {
+                    alturas.ajuste += real - estimar(m, v.max_b);
+                }
+                alturas.filas[i].alto = Some(real);
+                if t0.elapsed() > Duration::from_millis(5) {
+                    break;
+                }
+            }
+            ui.ctx().request_repaint();
+        }
+
+        // Al bajar seguimos "pegados" al final ~1,5 s: las fotos y stickers que terminan de cargar
+        // cambian la altura y, si no, el chat queda a medias. Se cancela si el usuario mueve la rueda.
+        // (Si se pidió ir a un mensaje concreto, eso tiene prioridad.)
         if bajar {
             ui.ctx().data_mut(|m| m.insert_temp(id_hasta, ahora + 1.5));
         }
         let hasta: f64 = ui.ctx().data(|m| m.get_temp(id_hasta).unwrap_or(0.0));
         let rueda = ui.ctx().input(|i| i.smooth_scroll_delta.y != 0.0 || i.pointer.any_down());
-        if rueda {
+        if rueda || v.ir_hecho {
             ui.ctx().data_mut(|m| m.remove::<f64>(id_hasta));
         }
-        if !v.ir_hecho && (bajar || (!rueda && ahora < hasta)) {
-            if bajar {
-                ui.scroll_to_cursor(Some(Align::BOTTOM));
-            } else {
-                ui.scroll_to_cursor_animation(Some(Align::BOTTOM), egui::style::ScrollAnimation::none());
+        let pegado = !v.ir_hecho && (bajar || (!rueda && ahora < hasta));
+        if pegado {
+            let animado = bajar && !recien_abierto && super::tema::con(|t| t.animaciones);
+            let anim = if animado { egui::style::ScrollAnimation::default() } else { egui::style::ScrollAnimation::none() };
+            // Si lo no leído no cabe en pantalla, se queda en la línea divisoria; si cabe, al final.
+            match y_divisor.filter(|yd| ui.cursor().min.y - yd > r.height() - 60.0) {
+                Some(yd) => ui.scroll_to_rect_animation(Rect::from_min_size(pos2(vista.left(), yd - 40.0), vec2(ancho, r.height() - 2.0)), Some(Align::TOP), anim),
+                None => ui.scroll_to_cursor_animation(Some(Align::BOTTOM), anim),
             }
-            pendientes = pendientes.max(20);
-        }
-        if v.ir_hecho {
-            pendientes = pendientes.max(20);
-        }
-        if pendientes > 0 {
-            ui.ctx().data_mut(|m| m.insert_temp(id_rep, pendientes - 1));
-            ui.ctx().request_repaint_after(Duration::from_millis(16));
+            alturas.ajuste = 0.0;
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        } else if v.ir_hecho {
+            ui.ctx().request_repaint();
         }
         // ¿Se ve el final del contenido? (decide si mostrar el botón ⌄).
         // Tolerancia: el último mensaje deja ~60 px de margen bajo él.
-        ui.cursor().min.y <= ui.clip_rect().bottom() + 90.0
+        let al_final = ui.cursor().min.y <= ui.clip_rect().bottom() + 90.0;
+        if al_final {
+            // Pegado al final manda `stick_to_bottom`: compensar movería la lista de más.
+            alturas.ajuste = 0.0;
+        }
+        al_final
     });
+    alturas.desplazado = salida.state.offset().y;
+    app.alturas = alturas;
 
     // Ir a un mensaje: ya se pidió el desplazamiento; ahora se resalta.
     let Pinta { acciones, ir, ir_hecho, .. } = v;
@@ -1380,6 +1797,8 @@ fn lista_mensajes(app: &mut App, ui: &mut Ui, r: Rect, d: &DatosChat, sel: Optio
         guardar(&ctx, id_ir(), None::<String>);
         if ir_hecho {
             guardar(&ctx, id_resaltado(), Some((id, ahora)));
+        } else {
+            avisar(app, "Ese mensaje no está guardado en este equipo");
         }
     }
 
@@ -1476,10 +1895,10 @@ fn tarjeta_inicio_grupo(app: &mut App, ui: &mut Ui, ancho: f32, d: &DatosChat) {
         )
     };
     if boton_contorno(ui, r1, ("grupo_anadir", &d.id), iconos::agregar_contacto, t1).clicked() {
-        avisar(app, "Añadir miembros no está disponible en este cliente");
+        super::grupos::anadir_miembros(&d.id);
     }
     if boton_contorno(ui, r2, ("grupo_invitar", &d.id), iconos::enlace, t2).clicked() {
-        avisar(app, "Invitar al grupo con un enlace no está disponible en este cliente");
+        super::grupos::enlace(app, &d.id);
     }
     ui.add_space(4.0);
 }
@@ -1491,7 +1910,7 @@ fn boton_contorno(ui: &mut Ui, r: Rect, id: impl std::hash::Hash + std::fmt::Deb
     if resp.hovered() {
         p.rect_filled(r, r.height() / 2.0, HOVER());
     }
-    p.rect_stroke(r, r.height() / 2.0, Stroke::new(1.0, BORDE), StrokeKind::Inside);
+    p.rect_stroke(r, r.height() / 2.0, Stroke::new(1.0, super::BORDE()), StrokeKind::Inside);
     icono(p, pos2(r.left() + 22.0, r.center().y), 18.0, VERDE());
     p.text(pos2(r.left() + 38.0, r.center().y), Align2::LEFT_CENTER, texto, negrita(13.5), VERDE());
     resp
@@ -1509,6 +1928,18 @@ fn ejecutar(app: &mut App, ctx: &egui::Context, d: &DatosChat, a: Accion) {
         }
         Accion::AlternarSeleccion(id) => alternar_seleccion(ctx, &d.id, &id),
         Accion::Reenviar(id) => abrir_reenvio(ctx, &d.id, vec![id]),
+        Accion::Reintentar(id) => app.enviar(Comando::Reintentar { chat: d.id.clone(), id }),
+        Accion::Enlace(Enlace::Web(url)) => {
+            if let Err(err) = open::that_detached(&url) {
+                avisar(app, &format!("No se pudo abrir el enlace: {err}"));
+            }
+        }
+        Accion::Enlace(Enlace::Persona(jid)) => {
+            if !info_chat::mismo_usuario(&jid, &d.yo) {
+                app.estado.lock().unwrap().chat_mut(&jid);
+                app.abrir_chat(&jid);
+            }
+        }
     }
 }
 
@@ -1614,29 +2045,15 @@ pub(super) fn reaccionar(app: &App, chat: &str, yo: &str, m: &Mensaje, emoji: &s
 
 /// Un mensaje: reserva su fila, dibuja la burbuja (o el sticker), las reacciones y los
 /// botones que aparecen al pasar el ratón (⌄ y 😊); en modo selección, la casilla.
-fn mensaje(app: &mut App, ui: &mut Ui, m: &Mensaje, i: usize, primero: bool, v: &mut Pinta) {
+/// Devuelve el alto que ocupó.
+fn mensaje(app: &mut App, ui: &mut Ui, m: &Mensaje, i: usize, primero: bool, v: &mut Pinta) -> f32 {
     let d = v.d;
     let ancho = ui.available_width();
     let seleccionando = v.sel.is_some();
     let marcado = v.sel.as_ref().is_some_and(|s| s.iter().any(|x| *x == m.id));
     let lado_izq = if seleccionando { v.lado.max(64.0) } else { v.lado };
-    let es_sticker = !m.eliminado && m.media.as_ref().is_some_and(|x| x.tipo == TipoMedia::Sticker);
-    // Mensajes de solo 1-3 emojis: grandes y sin burbuja (como WhatsApp).
-    let emojis = if es_sticker || m.eliminado || m.media.is_some() || m.cita.is_some() || m.enlace.is_some() || m.reenviado > 0 || m.encuesta.is_some() {
-        None
-    } else {
-        galley_emojis(ui, m)
-    };
-    let sin_burbuja = es_sticker || emojis.is_some();
-
-    let plan = if sin_burbuja { None } else { Some(medir(app, ui, m, d, primero, v.max_b, &v.busqueda)) };
-    let tam = match (&plan, &emojis) {
-        (Some(p), _) => vec2(p.ancho, p.alto),
-        (None, Some(g)) => tam_emojis(ui, m, g),
-        (None, None) => Vec2::splat(160.0),
-    };
-    let extra_reacciones = if m.reacciones.is_empty() { 0.0 } else { 20.0 };
-    let alto_fila = tam.y + extra_reacciones + if sin_burbuja { 4.0 } else { 0.0 };
+    let (plan, tam, alto_fila) = alto_de_mensaje(app, ui, m, d, primero, v.max_b);
+    let sin_burbuja = !matches!(plan, Dibujo::Burbuja(_));
     let (fila, _) = ui.allocate_exact_size(vec2(ancho, alto_fila), Sense::hover());
 
     // ¿Hay que desplazarse hasta este mensaje? (antes de saltar los que no se ven).
@@ -1645,7 +2062,7 @@ fn mensaje(app: &mut App, ui: &mut Ui, m: &Mensaje, i: usize, primero: bool, v: 
         v.ir_hecho = true;
     }
     if !ui.is_rect_visible(fila) {
-        return;
+        return alto_fila;
     }
 
     let x = if m.de_mi { fila.right() - v.lado - tam.x } else { fila.left() + lado_izq };
@@ -1669,11 +2086,19 @@ fn mensaje(app: &mut App, ui: &mut Ui, m: &Mensaje, i: usize, primero: bool, v: 
     let resp = ui.interact(b, ui.id().with(("burbuja", i)), Sense::click());
     let mut resp_media: Option<Response> = None;
     match &plan {
-        Some(pl) => resp_media = pintar_burbuja(app, ui, m, pl, b, d, primero, &mut v.acciones),
-        None => match &emojis {
-            Some(g) => pintar_emojis(ui, m, b, g),
-            None => pintar_sticker(app, ui, m, b, d),
-        },
+        Dibujo::Burbuja(pl) => resp_media = pintar_burbuja(app, ui, m, pl, b, d, primero, &resp, &v.busqueda, &mut v.acciones),
+        Dibujo::Emojis(g) => pintar_emojis(ui, m, b, g),
+        Dibujo::Sticker => pintar_sticker(app, ui, m, b, d),
+    }
+    if m.fallido && m.de_mi && !m.eliminado {
+        // "No se envió": pulsar para volver a intentarlo.
+        let g = p.layout_no_wrap("No se envió · Reintentar".into(), fuente(12.0), ROJO());
+        let rf = Rect::from_min_size(pos2(b.right() - g.size().x - 4.0, fila.bottom() - g.size().y - 1.0), g.size());
+        let resp = ui.interact(rf.expand(3.0), ui.id().with(("reintentar", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        p.galley(rf.min, g, ROJO());
+        if resp.clicked() {
+            v.acciones.push(Accion::Reintentar(m.id.clone()));
+        }
     }
     if !m.reacciones.is_empty() {
         pintar_reacciones(ui, m, b, i, v);
@@ -1688,10 +2113,10 @@ fn mensaje(app: &mut App, ui: &mut Ui, m: &Mensaje, i: usize, primero: bool, v: 
         if rf.clicked() && !m.id.is_empty() {
             v.acciones.push(Accion::AlternarSeleccion(m.id.clone()));
         }
-        return;
+        return alto_fila;
     }
     if m.id.is_empty() {
-        return;
+        return alto_fila;
     }
 
     // Doble clic en la burbuja: responder a ese mensaje (como en WhatsApp Web).
@@ -1717,17 +2142,16 @@ fn mensaje(app: &mut App, ui: &mut Ui, m: &Mensaje, i: usize, primero: bool, v: 
     let menu_abierto = v.menu_de.as_deref() == Some(m.id.as_str());
     let zona = Rect::from_min_max(pos2(b.left() - 56.0, b.top()), pos2(b.right() + 56.0, b.bottom()));
     if !(menu_abierto || ui.rect_contains_pointer(zona)) {
-        return;
+        return alto_fila;
     }
+    app.apuntado = Some(m.id.clone());
     let sobre_media = sin_burbuja
-        || plan.as_ref().is_some_and(|pl| {
-            pl.nombre.is_none()
+        || matches!(&plan, Dibujo::Burbuja(pl) if pl.nombre.is_none()
                 && pl.cita.is_none()
                 && pl.media.is_some()
-                && matches!(m.media.as_ref().map(|x| x.tipo), Some(TipoMedia::Imagen | TipoMedia::Video))
-        });
+                && matches!(m.media.as_ref().map(|x| x.tipo), Some(TipoMedia::Imagen | TipoMedia::Video)));
     // En stickers con sonido el altavoz ocupa la esquina: el ⌄ va debajo.
-    let baja = if plan.is_none() && m.media.as_ref().is_some_and(|x| x.sonido.is_some()) { 34.0 } else { 0.0 };
+    let baja = if sin_burbuja && m.media.as_ref().is_some_and(|x| x.sonido.is_some()) { 34.0 } else { 0.0 };
     let c = pos2(b.right() - 17.0, b.top() + 13.0 + baja);
     let rc = Rect::from_center_size(c, vec2(26.0, 22.0));
     if sobre_media {
@@ -1791,6 +2215,39 @@ fn mensaje(app: &mut App, ui: &mut Ui, m: &Mensaje, i: usize, primero: bool, v: 
             }));
         }
     }
+    alto_fila
+}
+
+/// Cómo se dibuja un mensaje, ya medido.
+enum Dibujo {
+    Burbuja(Box<Plan>),
+    /// Solo 1 a 3 emojis: grandes y sin burbuja.
+    Emojis(Arc<Galley>),
+    Sticker,
+}
+
+/// Mide un mensaje sin dibujarlo: (cómo se dibuja, tamaño de la burbuja, alto de la fila).
+fn alto_de_mensaje(app: &mut App, ui: &Ui, m: &Mensaje, d: &DatosChat, primero: bool, max_b: f32) -> (Dibujo, Vec2, f32) {
+    let sticker = !m.eliminado && m.media.as_ref().is_some_and(|x| x.tipo == TipoMedia::Sticker);
+    let con_algo = m.eliminado || m.media.is_some() || m.cita.is_some() || m.enlace.is_some() || m.reenviado > 0 || m.encuesta.is_some() || m.evento.is_some();
+    let (dibujo, tam) = if sticker {
+        (Dibujo::Sticker, Vec2::splat(160.0))
+    } else if let Some(g) = if con_algo { None } else { galley_emojis(ui, m) } {
+        let t = tam_emojis(ui, m, &g);
+        (Dibujo::Emojis(g), t)
+    } else {
+        let p = medir(app, ui, m, d, primero, max_b);
+        let t = vec2(p.ancho, p.alto);
+        (Dibujo::Burbuja(Box::new(p)), t)
+    };
+    let mut alto = tam.y + if m.reacciones.is_empty() { 0.0 } else { 20.0 };
+    if !matches!(dibujo, Dibujo::Burbuja(_)) {
+        alto += 4.0;
+    }
+    if m.fallido && m.de_mi && !m.eliminado {
+        alto += 18.0;
+    }
+    (dibujo, tam, alto)
 }
 
 /// ¿Es un carácter de emoji? (rangos principales de Unicode).
@@ -1903,11 +2360,7 @@ fn galley_emojis(ui: &Ui, m: &Mensaje) -> Option<Arc<Galley>> {
     let n = solo_emojis(&m.texto)?;
     let base = super::tema::con(|t| t.emoji_grande).clamp(20.0, 96.0);
     let tam = if n == 1 { base } else { base * 0.85 };
-    let texto: String = sin_vs(m.texto.trim())
-        .chars()
-        .filter(|c| *c != '\u{200d}')
-        .map(|c| if c.is_whitespace() { ' ' } else { c })
-        .collect();
+    let texto: String = m.texto.trim().chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
     Some(ui.painter().layout_no_wrap(texto, fuente(tam), Color32::WHITE))
 }
 
@@ -1963,7 +2416,7 @@ fn pintar_sticker(app: &mut App, ui: &mut Ui, m: &Mensaje, r: Rect, d: &DatosCha
             }
         }
         None => {
-            p.rect_filled(r, 12.0, RELLENO);
+            p.rect_filled(r, 12.0, super::RELLENO());
             if d.descargando.contains(&m.id) {
                 girador(ui, r.center(), 16.0, GRIS());
             } else {
@@ -2051,6 +2504,14 @@ struct CitaLista {
     natural: f32,
 }
 
+/// Texto del mensaje ya compuesto, con las zonas que se pueden pulsar.
+struct TextoListo {
+    g: Arc<Galley>,
+    y: f32,
+    /// Caracteres del texto compuesto → qué abren.
+    enlaces: Vec<(Range<usize>, Enlace)>,
+}
+
 /// Posiciones de cada parte de la burbuja (relativas a su esquina superior izquierda).
 struct Plan {
     ancho: f32,
@@ -2068,9 +2529,11 @@ struct Plan {
     /// Vista previa del enlace (arriba del texto).
     enlace: Option<(TarjetaEnlace, f32)>,
     media: Option<(Vec2, f32)>,
-    texto: Option<(Arc<Galley>, f32)>,
+    texto: Option<TextoListo>,
     /// Encuesta: (arriba, ancho, alto, y de la hora), relativo a la burbuja.
     encuesta: Option<(f32, f32, f32, f32)>,
+    /// Evento: (arriba, ancho, alto, y de la hora), relativo a la burbuja.
+    evento: Option<(f32, f32, f32, f32)>,
 }
 
 /// "Editado 3:25 p. m." o solo la hora.
@@ -2094,7 +2557,7 @@ fn ancho_meta(m: &Mensaje, hora: &Galley) -> f32 {
     w
 }
 
-fn medir(app: &mut App, ui: &Ui, m: &Mensaje, d: &DatosChat, primero: bool, max_b: f32, busqueda: &str) -> Plan {
+fn medir(app: &mut App, ui: &Ui, m: &Mensaje, d: &DatosChat, primero: bool, max_b: f32) -> Plan {
     let hora = ui.painter().layout_no_wrap(texto_hora(m), fuente(11.0), HORA_BURBUJA());
     let meta_ancho = ancho_meta(m, &hora);
     let media = if m.eliminado { None } else { m.media.as_ref() };
@@ -2145,7 +2608,7 @@ fn medir(app: &mut App, ui: &Ui, m: &Mensaje, d: &DatosChat, primero: bool, max_
     let mut cita = None;
     if let Some(c) = m.cita.as_ref().filter(|_| !m.eliminado) {
         let top = y + if cabecera { 3.0 } else { 4.0 };
-        let cl = preparar_cita(app, ui, c, &d.autor_cita(c), mx + 9.0);
+        let cl = preparar_cita(app, ui, d, c, &d.autor_cita(c), mx + 9.0);
         ancho = ancho.max(cl.natural + 8.0);
         y = top + cl.alto;
         cita = Some((cl, top));
@@ -2183,8 +2646,19 @@ fn medir(app: &mut App, ui: &Ui, m: &Mensaje, d: &DatosChat, primero: bool, max_
         encuesta = Some((top, w, alto_e, y_hora));
     }
 
+    // Evento (nombre, fecha, lugar, asistentes y botones).
+    let mut evento = None;
+    if let Some(ev) = m.evento.as_ref().filter(|_| !m.eliminado) {
+        let w = super::evento::ancho(max_b - 6.0);
+        let (alto_e, y_hora) = super::evento::medir(ui, ev, w);
+        let top = y + if cita.is_some() || cabecera { 3.0 } else { 2.0 };
+        ancho = ancho.max(w + 6.0);
+        y = top + alto_e;
+        evento = Some((top, w, alto_e, y_hora));
+    }
+
     // Texto (o pie de foto) y posición de la hora.
-    let hay_texto = m.eliminado || (encuesta.is_none() && (!m.texto.trim().is_empty() || media.is_none()));
+    let hay_texto = m.eliminado || (encuesta.is_none() && evento.is_none() && (!m.texto.trim().is_empty() || media.is_none()));
     let mut texto = None;
     let alto;
     let meta_y;
@@ -2198,7 +2672,7 @@ fn medir(app: &mut App, ui: &Ui, m: &Mensaje, d: &DatosChat, primero: bool, max_
         } else {
             (m.texto.as_str(), TEXTO(), false)
         };
-        let g = galley_texto(ui, t, mx, color, if m.eliminado { "" } else { busqueda }, cursiva);
+        let (g, enlaces) = galley_texto(ui, d, t, mx, color, cursiva);
         let top = y + if bloque.is_some() || enlace.is_some() {
             6.0
         } else if cita.is_some() {
@@ -2219,8 +2693,8 @@ fn medir(app: &mut App, ui: &Ui, m: &Mensaje, d: &DatosChat, primero: bool, max_
             alto = top + g.size().y + 20.0;
             meta_y = alto - 5.0;
         }
-        texto = Some((g, top));
-    } else if let Some((top, _, alto_e, y_hora)) = encuesta {
+        texto = Some(TextoListo { g, y: top, enlaces });
+    } else if let Some((top, _, alto_e, y_hora)) = encuesta.or(evento) {
         alto = top + alto_e + 3.0;
         meta_y = top + y_hora;
     } else if visual {
@@ -2238,7 +2712,7 @@ fn medir(app: &mut App, ui: &Ui, m: &Mensaje, d: &DatosChat, primero: bool, max_
         _ => ancho.min(max_b),
     };
     let meta = vec2(ancho - if sobre { 11.0 } else { 8.0 }, meta_y);
-    Plan { ancho, alto, hora, meta, meta_ancho, meta_sobre_foto: sobre, nombre, reenviado, cita, enlace, media: bloque, texto, encuesta }
+    Plan { ancho, alto, hora, meta, meta_ancho, meta_sobre_foto: sobre, nombre, reenviado, cita, enlace, media: bloque, texto, encuesta, evento }
 }
 
 /// Pinta la burbuja ya medida. Devuelve la respuesta del bloque multimedia, si lo hay.
@@ -2251,6 +2725,8 @@ fn pintar_burbuja(
     b: Rect,
     d: &DatosChat,
     primero: bool,
+    resp: &Response,
+    busqueda: &str,
     acciones: &mut Vec<Accion>,
 ) -> Option<Response> {
     let p = ui.painter().clone();
@@ -2312,8 +2788,30 @@ fn pintar_burbuja(
         let re = Rect::from_min_size(b.min + vec2(3.0, top), vec2(w, alto_e));
         super::encuesta::pintar(app, ui, re, &d.id, &d.yo, m, enc, if m.de_mi { d.burbuja_mia } else { BURBUJA_OTRO() });
     }
-    if let Some((g, y)) = &plan.texto {
-        p.galley(b.min + vec2(9.0, *y), g.clone(), TEXTO());
+    if let (Some(ev), Some((top, w, alto_e, _))) = (m.evento.as_ref().filter(|_| !m.eliminado), plan.evento) {
+        let re = Rect::from_min_size(b.min + vec2(3.0, top), vec2(w, alto_e));
+        super::evento::pintar(app, ui, re, &d.id, &d.yo, m, ev, if m.de_mi { d.burbuja_mia } else { BURBUJA_OTRO() });
+    }
+    if let Some(t) = &plan.texto {
+        let r = Rect::from_min_size(b.min + vec2(9.0, t.y), t.g.size());
+        if !busqueda.is_empty() && !m.eliminado {
+            resaltar(&p, r.min, &t.g, busqueda);
+        }
+        if m.id.is_empty() {
+            p.galley(r.min, t.g.clone(), TEXTO());
+        } else {
+            // Arrastrar selecciona el texto (Ctrl+C lo copia); el clic y el doble clic siguen siendo de la burbuja.
+            let rt = ui.interact(r, ui.id().with(("texto", &m.id)), Sense::drag());
+            egui::text_selection::LabelSelectionState::label_text_selection(ui, &rt, r.min, t.g.clone(), TEXTO(), Stroke::NONE);
+        }
+        if let Some(pos) = ui.input(|i| i.pointer.hover_pos()).filter(|_| resp.hovered() && !t.enlaces.is_empty()) {
+            if let Some((_, e)) = caracter_en(&t.g, pos - r.min).and_then(|c| t.enlaces.iter().find(|(z, _)| z.contains(&c))) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                if resp.clicked() {
+                    acciones.push(Accion::Enlace(e.clone()));
+                }
+            }
+        }
     }
 
     let meta = b.min + plan.meta;
@@ -2354,41 +2852,85 @@ fn pintar_meta(p: &Painter, abajo_der: Pos2, hora: &Arc<Galley>, m: &Mensaje, cl
     }
 }
 
-/// Texto del mensaje con el resaltado de la búsqueda (si la hay).
-fn galley_texto(ui: &Ui, texto: &str, ancho: f32, color: Color32, busqueda: &str, cursiva: bool) -> Arc<Galley> {
-    let fmt = TextFormat { font_id: fuente(14.5), color, italics: cursiva, ..Default::default() };
+/// Texto del mensaje con su formato (negrita, enlaces, menciones…) y las zonas que se pueden pulsar.
+fn galley_texto(ui: &Ui, d: &DatosChat, texto: &str, ancho: f32, color: Color32, cursiva: bool) -> (Arc<Galley>, Vec<(Range<usize>, Enlace)>) {
+    let tramos = if cursiva {
+        vec![Tramo { texto: texto.to_string(), estilo: Estilo { cursiva: true, ..Default::default() }, enlace: None }]
+    } else {
+        formato::analizar(texto, &|n| d.menciones.get(n).cloned())
+    };
     let mut job = LayoutJob::default();
     job.wrap.max_width = ancho;
-    let mut hecho = false;
-    if !busqueda.is_empty() {
-        let bajo = texto.to_lowercase();
-        // Solo si pasar a minúsculas no cambia las posiciones de los bytes.
-        if bajo.len() == texto.len() {
-            let mut rangos = Vec::new();
-            let mut i = 0;
-            while let Some(pos) = bajo[i..].find(busqueda) {
-                let a = i + pos;
-                let b = a + busqueda.len();
-                rangos.push((a, b));
-                i = b;
-            }
-            if !rangos.is_empty() && rangos.iter().all(|&(a, b)| texto.is_char_boundary(a) && texto.is_char_boundary(b)) {
-                let marcado = TextFormat { background: RESALTADO, color: TEXTO(), ..fmt.clone() };
-                let mut ult = 0;
-                for (a, b) in rangos {
-                    job.append(&texto[ult..a], 0.0, fmt.clone());
-                    job.append(&texto[a..b], 0.0, marcado.clone());
-                    ult = b;
-                }
-                job.append(&texto[ult..], 0.0, fmt.clone());
-                hecho = true;
-            }
+    let mut enlaces = Vec::new();
+    let mut n = 0;
+    for t in &tramos {
+        let e = t.estilo;
+        let color = if t.enlace.is_some() { AZUL_VISTO() } else if e.tenue { GRIS() } else { color };
+        let font_id = if e.mono {
+            egui::FontId::monospace(13.5)
+        } else if e.negrita {
+            negrita(14.5)
+        } else {
+            fuente(14.5)
+        };
+        job.append(
+            &t.texto,
+            0.0,
+            TextFormat {
+                font_id,
+                color,
+                italics: e.cursiva,
+                strikethrough: if e.tachado { Stroke::new(1.2, color) } else { Stroke::NONE },
+                underline: if matches!(t.enlace, Some(Enlace::Web(_))) { Stroke::new(1.0, color.gamma_multiply(0.6)) } else { Stroke::NONE },
+                background: if e.mono { Color32::from_black_alpha(60) } else { Color32::TRANSPARENT },
+                ..Default::default()
+            },
+        );
+        let largo = t.texto.chars().count();
+        if let Some(e) = &t.enlace {
+            enlaces.push((n..n + largo, e.clone()));
         }
+        n += largo;
     }
-    if !hecho {
-        job.append(texto, 0.0, fmt);
+    (ui.painter().layout_job(job), enlaces)
+}
+
+/// Carácter que hay justo debajo de `p` (relativo al texto); `None` si cae fuera de las letras.
+fn caracter_en(g: &Galley, p: Vec2) -> Option<usize> {
+    let mut n = 0;
+    for fila in &g.rows {
+        if fila.rect().contains(p.to_pos2()) {
+            let x = p.x - fila.pos.x;
+            return fila.glyphs.iter().position(|l| x >= l.pos.x && x < l.pos.x + l.advance_width).map(|i| n + i);
+        }
+        n += fila.char_count_including_newline().0;
     }
-    ui.painter().layout_job(job)
+    None
+}
+
+/// Pinta el fondo amarillo de lo buscado (sin distinguir mayúsculas ni tildes).
+fn resaltar(p: &Painter, origen: Pos2, g: &Galley, busqueda: &str) {
+    let texto = super::sin_tildes(&g.job.text);
+    let buscado = super::sin_tildes(busqueda);
+    if buscado.is_empty() {
+        return;
+    }
+    let mut desde = 0;
+    while let Some(pos) = texto[desde..].find(&buscado) {
+        let a = texto[..desde + pos].chars().count();
+        let b = a + buscado.chars().count();
+        let mut n = 0;
+        for fila in &g.rows {
+            let (ini, fin) = (a.max(n), b.min(n + fila.glyphs.len()));
+            if ini < fin {
+                let (x0, ult) = (fila.glyphs[ini - n].pos.x, &fila.glyphs[fin - n - 1]);
+                let r = Rect::from_min_max(pos2(x0, 0.0), pos2(ult.pos.x + ult.advance_width, fila.size.y));
+                p.rect_filled(r.translate(origen.to_vec2() + fila.pos.to_vec2()).expand2(vec2(1.0, 0.0)), 3.0, super::RESALTADO());
+            }
+            n += fila.char_count_including_newline().0;
+        }
+        desde += pos + buscado.len();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2541,7 +3083,7 @@ fn texto_cita(c: &Cita) -> String {
     format!("{emoji} {cuerpo}").trim().to_string()
 }
 
-fn preparar_cita(app: &mut App, ui: &Ui, c: &Cita, autor: &str, max_w: f32) -> CitaLista {
+fn preparar_cita(app: &mut App, ui: &Ui, d: &DatosChat, c: &Cita, autor: &str, max_w: f32) -> CitaLista {
     let color = if c.de_mi { AZUL_TU } else { color_nombre(&c.autor_jid) };
     // Miniatura a la derecha si el citado es una foto, video o sticker.
     let mini = match c.media {
@@ -2554,7 +3096,7 @@ fn preparar_cita(app: &mut App, ui: &Ui, c: &Cita, autor: &str, max_w: f32) -> C
     let lado_mini = if mini.is_some() { 56.0 } else { 0.0 };
     let ancho_txt = (max_w - 12.0 - 10.0 - lado_mini).max(40.0);
     let autor = una_linea(ui, autor, negrita(13.0), color, ancho_txt);
-    let mut job = LayoutJob::simple(texto_cita(c), fuente(13.0), GRIS(), ancho_txt);
+    let mut job = LayoutJob::simple(formato::plano(&texto_cita(c), &|n| d.menciones.get(n).cloned()), fuente(13.0), GRIS(), ancho_txt);
     job.wrap.max_rows = 2;
     job.wrap.break_anywhere = false;
     job.wrap.overflow_character = Some('…');
@@ -2644,7 +3186,7 @@ fn pintar_visual(app: &mut App, ui: &mut Ui, m: &Mensaje, md: &Media, r: Rect, d
             egui::Image::new((t.id(), r.size())).corner_radius(6).paint_at(ui, r);
         }
         None => {
-            p.rect_filled(r, 6.0, RELLENO);
+            p.rect_filled(r, 6.0, super::RELLENO());
             if es_foto {
                 iconos::foto(&p, r.center(), 40.0, GRIS_ICONO());
             }
@@ -2717,21 +3259,45 @@ fn pintar_audio(app: &mut App, ui: &mut Ui, m: &Mensaje, md: &Media, r: Rect, d:
         iconos::play(&p, c_play, 26.0, GRIS_ICONO());
     }
 
-    // Forma de onda pseudoaleatoria (determinista por mensaje).
+    // Forma de onda: la que mandó WhatsApp o, si no trae, una inventada (siempre igual por mensaje).
     let x0 = c_play.x + 24.0;
-    let x1 = r.right() - 12.0;
+    let x1 = r.right() - if activo { 58.0 } else { 12.0 };
     let n = (((x1 - x0) / 4.0) as usize).max(1);
     let mut s = hash(&m.id) | 1;
     let reproducido = Color32::from_rgb(0x8a, 0xd0, 0xf0);
-    let pendiente = Color32::from_white_alpha(70);
+    let pendiente = TEXTO().gamma_multiply(0.28);
     for k in 0..n {
-        let h = 4.0 + azar(&mut s) * 16.0;
+        let h = match md.ondas.get(k * md.ondas.len() / n) {
+            Some(v) => 3.0 + (*v).min(100) as f32 * 0.19,
+            None => 4.0 + azar(&mut s) * 16.0,
+        };
         let x = x0 + k as f32 * 4.0 + 1.0;
         let color = if (k as f32 + 0.5) / n as f32 <= progreso { reproducido } else { pendiente };
         p.rect_filled(Rect::from_center_size(pos2(x, cy), vec2(2.5, h)), 1.0, color);
     }
     let xp = x0 + (x1 - x0) * progreso;
     p.circle_filled(pos2(xp, cy), 6.5, AZUL_VISTO());
+    if activo {
+        // Pulsar o arrastrar sobre la onda salta a ese punto.
+        let ro = ui
+            .interact(Rect::from_min_max(pos2(x0 - 6.0, cy - 14.0), pos2(x1 + 6.0, cy + 14.0)), ui.id().with(("onda", &m.id)), Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if let Some(pos) = ro.interact_pointer_pos().filter(|_| ro.clicked() || ro.drag_stopped()) {
+            app.saltar_audio((pos.x - x0) / (x1 - x0));
+        }
+        // Velocidad: 1× → 1,5× → 2×.
+        let rv = Rect::from_center_size(pos2(r.right() - 27.0, cy), vec2(40.0, 22.0));
+        let resp_v = ui
+            .interact(rv, ui.id().with(("velocidad", &m.id)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Velocidad de reproducción");
+        p.rect_filled(rv, 11.0, Color32::from_black_alpha(if resp_v.hovered() { 120 } else { 80 }));
+        let t = if app.velocidad.fract() == 0.0 { format!("{}×", app.velocidad as u8) } else { format!("{:.1}×", app.velocidad).replace('.', ",") };
+        p.text(rv.center(), Align2::CENTER_CENTER, t, negrita(12.0), Color32::WHITE);
+        if resp_v.clicked() {
+            app.cambiar_velocidad(0);
+        }
+    }
 
     // Duración (o posición actual) abajo a la izquierda.
     let t = if activo { mmss(actual) } else { mmss(total) };
@@ -2809,6 +3375,23 @@ pub(super) fn girador(ui: &Ui, c: Pos2, r: f32, color: Color32) {
 // Barra de escribir (3.8) y barra de selección
 // ---------------------------------------------------------------------------
 
+/// Márgenes del campo de texto dentro de la píldora (clip y emojis a la izquierda, micrófono a la derecha).
+const MARGEN_CAMPO_IZQ: f32 = 94.0;
+const MARGEN_CAMPO_DER: f32 = 56.0;
+/// Líneas que crece la caja antes de tener su propia barra de desplazamiento.
+const LINEAS_MAXIMAS: f32 = 7.0;
+
+/// Alto de la caja de escribir: una línea, o las que ocupe el texto (hasta `LINEAS_MAXIMAS`).
+fn alto_caja(app: &App, ui: &Ui, ancho: f32) -> f32 {
+    if app.entrada.is_empty() || crate::grabadora::grabando() {
+        return ALTO_PILDORA;
+    }
+    let f = fuente(15.0);
+    let una = ui.fonts_mut(|x| x.row_height(&f));
+    let alto = ui.painter().layout(app.entrada.clone(), f, TEXTO(), ancho.max(60.0)).size().y;
+    ALTO_PILDORA + (alto.min(una * LINEAS_MAXIMAS) - una).max(0.0)
+}
+
 /// Devuelve (rect de la píldora, rect del botón clip, rect del botón emoji).
 fn barra_escribir(app: &mut App, ui: &mut Ui, r: Rect, d: &DatosChat, edicion: Option<&Edicion>) -> (Rect, Rect, Rect) {
     let ctx = ui.ctx().clone();
@@ -2817,6 +3400,7 @@ fn barra_escribir(app: &mut App, ui: &mut Ui, r: Rect, d: &DatosChat, edicion: O
     let p = ui.painter().clone();
     p.rect_filled(pild.translate(vec2(0.0, 1.0)), 24.0, Color32::from_black_alpha(50));
     p.rect_filled(pild, 24.0, BURBUJA_OTRO());
+    // Los iconos van abajo aunque la caja crezca.
     let fila = Rect::from_min_max(pos2(pild.left(), pild.bottom() - ALTO_PILDORA), pild.max);
 
     // Vista previa: mensaje que se edita o mensaje al que se responde.
@@ -2831,7 +3415,7 @@ fn barra_escribir(app: &mut App, ui: &mut Ui, r: Rect, d: &DatosChat, edicion: O
         }
     } else if let Some(c) = app.respondiendo.clone() {
         let autor = d.autor_cita(&c);
-        let cl = preparar_cita(app, ui, &c, &autor, rc.width());
+        let cl = preparar_cita(app, ui, d, &c, &autor, rc.width());
         pintar_cita(ui, rc, &cl, CITA_FONDO());
         let x = boton_icono(ui, pos2(pild.right() - 28.0, rc.center().y), 18.0, "cancelar_respuesta", |p, c, col| {
             iconos::cerrar(p, c, 20.0, col)
@@ -2882,24 +3466,53 @@ fn barra_escribir(app: &mut App, ui: &mut Ui, r: Rect, d: &DatosChat, edicion: O
         guardar(&ctx, id_reaccion(), None::<String>);
     }
 
-    // Campo de texto sin marco.
-    let campo = Rect::from_min_max(pos2(pild.left() + 94.0, fila.top()), pos2(pild.right() - 56.0, fila.bottom()));
-    let mut hijo = ui.new_child(
-        UiBuilder::new()
-            .id_salt("campo_mensaje")
-            .max_rect(campo)
-            .layout(Layout::left_to_right(Align::Center)),
+    // Campo de texto sin marco: crece con lo escrito. Enter envía y Shift+Enter baja de línea
+    // (al revés si en Ajustes > Chats se desactiva "Enter para enviar").
+    let enter_envia = super::ajustes::ajustes_locales(&ctx).enter_envia;
+    let ancho_campo = pild.width() - MARGEN_CAMPO_IZQ - MARGEN_CAMPO_DER;
+    let campo = Rect::from_min_max(
+        pos2(pild.left() + MARGEN_CAMPO_IZQ, pild.bottom() - alto_caja(app, ui, ancho_campo)),
+        pos2(pild.right() - MARGEN_CAMPO_DER, pild.bottom()),
     );
-    let resp = hijo.add(
-        egui::TextEdit::singleline(&mut app.entrada)
-            .id(Id::new("entrada_mensaje"))
-            .frame(egui::Frame::NONE)
-            .hint_text(egui::RichText::new("Escribe un mensaje").color(GRIS()))
-            .font(fuente(15.0))
-            .text_color(TEXTO())
-            .desired_width(campo.width()),
-    );
+    let una_fila = ui.fonts_mut(|x| x.row_height(&fuente(15.0)));
+    let hueco = campo.shrink2(vec2(0.0, (ALTO_PILDORA - una_fila) / 2.0));
+    let mut hijo = ui.new_child(UiBuilder::new().id_salt("campo_mensaje").max_rect(hueco));
+    let tecla = if enter_envia { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+    // Escribir sin tener ningún campo elegido va al mensaje, como en WhatsApp Web.
+    if ctx.memory(|m| m.focused().is_none())
+        && capas::libre(&ctx, capas::CONVERSACION)
+        && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if !t.trim().is_empty())))
+    {
+        ctx.memory_mut(|m| m.request_focus(Id::new("entrada_mensaje")));
+    }
+    super::menciones::teclas(app, &ctx);
+    let resp = egui::ScrollArea::vertical()
+        .id_salt("campo_mensaje_lineas")
+        .auto_shrink([false, false])
+        .show(&mut hijo, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut app.entrada)
+                    .id(Id::new("entrada_mensaje"))
+                    .frame(egui::Frame::NONE)
+                    .margin(Margin::ZERO)
+                    .hint_text(egui::RichText::new("Escribe un mensaje").color(GRIS()))
+                    .font(fuente(15.0))
+                    .text_color(TEXTO())
+                    .desired_rows(1)
+                    .desired_width(ancho_campo)
+                    .return_key(egui::KeyboardShortcut::new(tecla, Key::Enter)),
+            )
+        })
+        .inner;
     menu_pegar(&resp, &mut app.entrada, Id::new("entrada_mensaje"));
+    if resp.changed() && super::ajustes::ajustes_locales(&ctx).emojis_texto {
+        super::menciones::caritas(app, &ctx);
+    }
+    if d.grupo && resp.has_focus() {
+        super::menciones::actualizar(app, &ctx, &d.id, pild);
+    } else {
+        app.mencion = None;
+    }
     // "Escribiendo…" (no al editar un mensaje ya enviado).
     if resp.changed() && edicion.is_none() && d.conectado {
         if app.entrada.trim().is_empty() {
@@ -2908,26 +3521,22 @@ fn barra_escribir(app: &mut App, ui: &mut Ui, r: Rect, d: &DatosChat, edicion: O
             notar_tecla(app, &ctx, &d.id, ahora);
         }
     }
-    let mut enviar = false;
-    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-        enviar = true;
-        resp.request_focus();
-    }
+    let mut enviar = resp.has_focus()
+        && ui.input(|i| {
+            i.events.iter().any(|e| match e {
+                egui::Event::Key { key: Key::Enter, pressed: true, repeat: false, modifiers, .. } => {
+                    if enter_envia { !modifiers.shift && !modifiers.alt } else { modifiers.command }
+                }
+                _ => false,
+            })
+        });
 
     // Micrófono, enviar o confirmar la edición.
     let c_der = pos2(pild.right() - 26.0, fila.center().y);
     if edicion.is_none() && app.entrada.trim().is_empty() {
         let mic = boton_icono(ui, c_der, 20.0, "microfono", |p, c, _| iconos::microfono(p, c, 24.0, TEXTO()));
         if mic.on_hover_text("Mensaje de voz").clicked() {
-            match crate::grabadora::empezar() {
-                Ok(()) => {
-                    guardar(&ctx, id_grabacion_chat(), d.id.clone());
-                    app.menu_adjuntar = false;
-                    app.panel_emojis = false;
-                    dejar_de_escribir(app, &ctx);
-                }
-                Err(err) => avisar(app, &err),
-            }
+            empezar_grabacion(app, &ctx, &d.id);
         }
     } else {
         let rb = Rect::from_center_size(c_der, Vec2::splat(40.0));
@@ -2948,7 +3557,7 @@ fn barra_escribir(app: &mut App, ui: &mut Ui, r: Rect, d: &DatosChat, edicion: O
     }
 
     if enviar {
-        let texto = app.entrada.trim().to_string();
+        let texto = super::menciones::a_numeros(&app.estado.lock().unwrap(), &d.id, app.entrada.trim());
         if let Some(ed) = edicion {
             if !texto.is_empty() && texto != ed.original.trim() {
                 app.enviar(Comando::EditarMensaje { chat: d.id.clone(), id: ed.id.clone(), texto });
@@ -2959,6 +3568,7 @@ fn barra_escribir(app: &mut App, ui: &mut Ui, r: Rect, d: &DatosChat, edicion: O
             let cita = app.respondiendo.take();
             app.enviar(Comando::Enviar { chat: d.id.clone(), texto, cita });
             app.entrada.clear();
+            app.divisor = None;
             app.ir_al_final = true;
         }
     }
@@ -3051,17 +3661,7 @@ fn barra_grabacion(app: &mut App, ui: &mut Ui, fila: Rect, d: &DatosChat, dur: D
     p.circle_filled(c_enviar, 20.0, verde);
     iconos::enviar(&p, c_enviar, 20.0, FONDO());
     if re.clicked() {
-        match crate::grabadora::terminar() {
-            Some(g) => {
-                let cita = app.respondiendo.take();
-                app.enviar(Comando::EnviarNotaVoz { chat: d.id.clone(), ruta: g.ruta, segundos: g.segundos, ondas: g.ondas, cita });
-                app.ir_al_final = true;
-            }
-            None => {
-                let msg = crate::grabadora::error().unwrap_or_else(|| "El mensaje de voz es demasiado corto".to_string());
-                avisar(app, &msg);
-            }
-        }
+        enviar_grabacion(app, &d.id);
         return;
     }
 
@@ -3435,9 +4035,9 @@ fn panel_emojis(app: &mut App, ctx: &egui::Context, ancla: Pos2, pildora_r: Rect
                                 modo = k;
                             }
                         }
-                        p.rect_stroke(rs, 17.0, Stroke::new(1.0, Color32::from_rgb(0x3b, 0x3d, 0x3d)), StrokeKind::Inside);
+                        p.rect_stroke(rs, 17.0, Stroke::new(1.0, super::BORDE()), StrokeKind::Inside);
                         for k in 1..3 {
-                            p.vline(rs.left() + seg * k as f32, rs.y_range(), Stroke::new(1.0, Color32::from_rgb(0x3b, 0x3d, 0x3d)));
+                            p.vline(rs.left() + seg * k as f32, rs.y_range(), Stroke::new(1.0, super::BORDE()));
                         }
                     }
                 });
@@ -3493,7 +4093,7 @@ enum OpMsg {
 }
 
 /// Opciones según el tipo de mensaje (None = separador), con los textos de WhatsApp Web.
-fn opciones_menu(m: &Mensaje, ahora: i64) -> Vec<Option<(OpMsg, &'static str, Icono)>> {
+fn opciones_menu(m: &Mensaje, fijado: bool, ahora: i64) -> Vec<Option<(OpMsg, &'static str, Icono)>> {
     let mut v: Vec<Option<(OpMsg, &'static str, Icono)>> = Vec::new();
     if m.eliminado {
         v.push(Some((OpMsg::Seleccionar, "Seleccionar", iconos::seleccionar as Icono)));
@@ -3515,10 +4115,13 @@ fn opciones_menu(m: &Mensaje, ahora: i64) -> Vec<Option<(OpMsg, &'static str, Ic
     }
     v.push(Some((OpMsg::Reaccionar, "Reaccionar", iconos::emoji as Icono)));
     v.push(Some((OpMsg::Reenviar, "Reenviar", info_chat::ico_reenviar as Icono)));
+    if tipo == Some(TipoMedia::Imagen) {
+        v.push(Some((OpMsg::CopiarSticker, "Copiar imagen", info_chat::ico_copiar as Icono)));
+    }
     if tipo.is_some() && !sticker {
         v.push(Some((OpMsg::AbrirCon, "Abrir con otra aplicación", iconos::descarga as Icono)));
     }
-    v.push(Some((OpMsg::Fijar, "Fijar", iconos::fijar as Icono)));
+    v.push(Some((OpMsg::Fijar, if fijado { "Desfijar" } else { "Fijar" }, iconos::fijar as Icono)));
     if !sticker {
         v.push(Some((OpMsg::MetaAi, "Pregúntale a Meta AI", iconos::meta_ai as Icono)));
     }
@@ -3550,7 +4153,7 @@ fn menu_mensaje(app: &mut App, ctx: &egui::Context, d: &DatosChat) {
         cerrar_menu_msg(ctx);
         return;
     };
-    let opciones = if mm.solo_reacciones { Vec::new() } else { opciones_menu(m, ahora_unix()) };
+    let opciones = if mm.solo_reacciones { Vec::new() } else { opciones_menu(m, d.fijados.iter().any(|f| f.0 == m.id), ahora_unix()) };
     let alto_menu: f32 = opciones.iter().map(|o| if o.is_some() { 40.0 } else { 9.0 }).sum::<f32>() + 16.0;
     let pantalla = ctx.content_rect();
     // Cerca del borde de abajo el menú se abre hacia arriba (y la barra de reacciones, debajo).
@@ -3674,7 +4277,13 @@ fn aplicar_op_msg(app: &mut App, ctx: &egui::Context, d: &DatosChat, m: &Mensaje
                 abrir_media(app, m.id.clone(), md.clone());
             }
         }
-        OpMsg::Fijar => avisar(app, "Fijar mensajes no está disponible en este cliente"),
+        OpMsg::Fijar => {
+            if d.fijados.iter().any(|f| f.0 == m.id) {
+                app.enviar(Comando::FijarMensaje { chat: d.id.clone(), id: m.id.clone(), autor_jid: m.autor_jid.clone(), de_mi: m.de_mi, segundos: 0 });
+            } else {
+                super::grupos::fijar(&d.id, m);
+            }
+        }
         OpMsg::MetaAi => avisar(app, "Meta AI no está disponible en este cliente"),
         OpMsg::Destacar(v) => app.enviar(Comando::Destacar {
             chat: d.id.clone(),
@@ -3684,7 +4293,11 @@ fn aplicar_op_msg(app: &mut App, ctx: &egui::Context, d: &DatosChat, m: &Mensaje
             destacar: v,
         }),
         OpMsg::FavoritoSticker => avisar(app, "Los stickers favoritos todavía no están disponibles en este cliente"),
-        OpMsg::CopiarSticker => copiar_sticker(app, ctx, m),
+        OpMsg::CopiarSticker => {
+            if let Some(md) = &m.media {
+                copiar_imagen(app, ctx, &m.id, md);
+            }
+        }
         OpMsg::Seleccionar => {
             terminar_edicion(app, ctx);
             app.respondiendo = None;
@@ -3704,6 +4317,59 @@ fn aplicar_op_msg(app: &mut App, ctx: &egui::Context, d: &DatosChat, m: &Mensaje
     }
 }
 
+/// Abre o cierra el panel "Info." del chat (atajo Alt+I).
+pub(super) fn alternar_info(ctx: &egui::Context, chat: &str) {
+    if info_chat::panel_abierto(ctx, chat).is_some() {
+        info_chat::cerrar_panel(ctx);
+    } else {
+        info_chat::abrir_panel(ctx, chat, if chat.ends_with("@g.us") { PanelDer::InfoGrupo } else { PanelDer::InfoContacto });
+    }
+}
+
+/// Empieza a editar si todavía se puede (mío, de texto y reciente).
+pub(super) fn editar_mensaje(app: &mut App, ctx: &egui::Context, chat: &str, m: &Mensaje) -> bool {
+    let puede = puede_editar(m, ahora_unix());
+    if puede {
+        empezar_edicion(app, ctx, chat, m);
+    }
+    puede
+}
+
+/// Empieza a grabar un mensaje de voz en este chat.
+pub(super) fn empezar_grabacion(app: &mut App, ctx: &egui::Context, chat: &str) {
+    if crate::grabadora::grabando() {
+        return;
+    }
+    // Que no se grabe lo que esté sonando.
+    if let Some(r) = app.reproductor.take() {
+        r.jugador.stop();
+    }
+    match crate::grabadora::empezar() {
+        Ok(()) => {
+            guardar(ctx, id_grabacion_chat(), chat.to_string());
+            app.menu_adjuntar = false;
+            app.panel_emojis = false;
+            dejar_de_escribir(app, ctx);
+        }
+        Err(err) => avisar(app, &err),
+    }
+}
+
+/// Termina la grabación y la manda.
+pub(super) fn enviar_grabacion(app: &mut App, chat: &str) {
+    match crate::grabadora::terminar() {
+        Some(g) => {
+            let cita = app.respondiendo.take();
+            app.enviar(Comando::EnviarNotaVoz { chat: chat.to_string(), ruta: g.ruta, segundos: g.segundos, ondas: g.ondas, cita });
+            app.ir_al_final = true;
+        }
+        None => {
+            let msg = crate::grabadora::error().unwrap_or_else(|| "El mensaje de voz es demasiado corto".to_string());
+            avisar(app, &msg);
+        }
+    }
+}
+
 /// Empieza a responder a un mensaje (cita en la barra de escribir y foco en la caja).
 pub(super) fn responder_a(app: &mut App, ctx: &egui::Context, m: &Mensaje) {
     terminar_edicion(app, ctx);
@@ -3712,19 +4378,18 @@ pub(super) fn responder_a(app: &mut App, ctx: &egui::Context, m: &Mensaje) {
     ctx.memory_mut(|mem| mem.request_focus(Id::new("entrada_mensaje")));
 }
 
-/// Copia la imagen del sticker (ya descargado en la caché) al portapapeles.
-fn copiar_sticker(app: &App, ctx: &egui::Context, m: &Mensaje) {
-    let Some(md) = &m.media else { return };
-    let ruta = crate::media::ruta_cache(&m.id, md);
+/// Copia al portapapeles una foto o sticker ya descargado en la caché.
+pub(super) fn copiar_imagen(app: &App, ctx: &egui::Context, id: &str, md: &Media) {
+    let ruta = crate::media::ruta_cache(id, md);
     let imagen = std::fs::read(&ruta).ok().and_then(|b| image::load_from_memory(&b).ok());
     match imagen {
         Some(img) => {
             let rgba = img.to_rgba8();
             let (w, h) = rgba.dimensions();
             ctx.copy_image(egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw()));
-            avisar(app, "Imagen del sticker copiada");
+            avisar(app, "Imagen copiada");
         }
-        None => avisar(app, "El sticker todavía no se ha descargado"),
+        None => avisar(app, "La imagen todavía no se ha descargado"),
     }
 }
 
@@ -3739,7 +4404,7 @@ fn dialogo_reenviar(app: &mut App, ctx: &egui::Context) {
         e.chats_ordenados().iter().map(|c| (c.id.clone(), e.nombre_de(&c.id))).collect()
     };
     let pantalla = ctx.content_rect();
-    let mut cerrar = ctx.input(|i| i.key_pressed(Key::Escape));
+    let mut cerrar = capas::esc(ctx, capas::DIALOGO);
     let mut enviar = false;
 
     egui::Area::new(Id::new("conversacion_modal_reenviar"))
@@ -3771,7 +4436,7 @@ fn dialogo_reenviar(app: &mut App, ctx: &egui::Context) {
             // Buscador.
             let rb = Rect::from_min_size(pos2(caja.left() + 20.0, caja.top() + 60.0), vec2(caja.width() - 40.0, 38.0));
             buscador(ui, rb, &mut rv.busqueda, "Buscar", "buscar_reenviar");
-            let filtro = rv.busqueda.trim().to_lowercase();
+            let filtro = super::sin_tildes(&rv.busqueda.trim());
 
             // Lista de chats con casillas.
             let pie = Rect::from_min_max(pos2(caja.left(), caja.bottom() - 72.0), caja.max);
@@ -3785,7 +4450,7 @@ fn dialogo_reenviar(app: &mut App, ctx: &egui::Context) {
                 ui.painter().text(pos2(rt.left() + 26.0, rt.center().y), Align2::LEFT_CENTER, "Chats recientes", fuente(14.0), VERDE());
                 let mut alguno = false;
                 for (jid, nombre) in &chats {
-                    if !filtro.is_empty() && !nombre.to_lowercase().contains(&filtro) {
+                    if !filtro.is_empty() && !super::sin_tildes(&nombre).contains(&filtro) {
                         continue;
                     }
                     alguno = true;
@@ -3903,7 +4568,7 @@ fn dialogo_confirmacion(app: &mut App, ctx: &egui::Context) {
     };
 
     let mut decision: Option<u8> = None;
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+    if capas::esc(ctx, capas::CONFIRMAR) {
         decision = Some(0);
     }
     let pantalla = ctx.content_rect();
@@ -3937,7 +4602,7 @@ fn dialogo_confirmacion(app: &mut App, ctx: &egui::Context) {
                 let ancho_ok = (p.layout_no_wrap(boton.clone(), negrita(14.5), TEXTO()).size().x + 40.0).max(110.0);
                 let b_ok = Rect::from_min_size(pos2(caja.right() - 24.0 - ancho_ok, caja.bottom() - 24.0 - 40.0), vec2(ancho_ok, 40.0));
                 let b_cancelar = Rect::from_min_size(pos2(b_ok.left() - 12.0 - 110.0, b_ok.top()), vec2(110.0, 40.0));
-                if pildora(ui, b_cancelar, "modal_cancelar", FONDO_RIEL(), "Cancelar", VERDE(), Some(BORDE)).clicked() {
+                if pildora(ui, b_cancelar, "modal_cancelar", FONDO_RIEL(), "Cancelar", VERDE(), Some(super::BORDE())).clicked() {
                     decision = Some(0);
                 }
                 if pildora(ui, b_ok, "modal_aceptar", if peligro { ROJO() } else { VERDE() }, &boton, FONDO(), None).clicked() {
@@ -3951,7 +4616,7 @@ fn dialogo_confirmacion(app: &mut App, ctx: &egui::Context) {
                 let mut yb = caja.bottom() - 24.0 - alto_botones;
                 for (k, t) in &columna {
                     let rb = Rect::from_min_size(pos2(caja.right() - 24.0 - ancho_b, yb), vec2(ancho_b, 40.0));
-                    if pildora(ui, rb, ("modal_eliminar", *k), FONDO_RIEL(), t, VERDE(), Some(BORDE)).clicked() {
+                    if pildora(ui, rb, ("modal_eliminar", *k), FONDO_RIEL(), t, VERDE(), Some(super::BORDE())).clicked() {
                         decision = Some(*k);
                     }
                     yb += 52.0;
@@ -4282,11 +4947,15 @@ fn rejilla_stickers(app: &mut App, ui: &mut Ui, r: Rect) -> Option<(String, Medi
                     }
                     if extra == 1 && k == 0 {
                         // Botón "Crear".
-                        pp.rect_stroke(cr.shrink(8.0), 12.0, Stroke::new(1.0, Color32::from_rgb(0x3b, 0x3d, 0x3d)), StrokeKind::Inside);
+                        pp.rect_stroke(cr.shrink(8.0), 12.0, Stroke::new(1.0, super::BORDE()), StrokeKind::Inside);
                         pp.text(cr.center() - vec2(0.0, 10.0), Align2::CENTER_CENTER, "+", fuente(26.0), TEXTO());
                         pp.text(cr.center() + vec2(0.0, 16.0), Align2::CENTER_CENTER, "Crear", fuente(12.0), GRIS());
                         if resp.clicked() {
-                            avisar(app, "Crear stickers todavía no está disponible en este cliente");
+                            let abierto = app.estado.lock().unwrap().abierto.clone();
+                            if let Some(chat) = abierto {
+                                super::adjuntar::elegir(&chat, super::adjuntar::Tipo::Sticker);
+                                app.panel_emojis = false;
+                            }
                         }
                         continue;
                     }
@@ -4305,7 +4974,7 @@ fn rejilla_stickers(app: &mut App, ui: &mut Ui, r: Rect) -> Option<(String, Medi
                             egui::Image::new((t.id(), ri.size())).paint_at(ui, ri);
                         }
                         None => {
-                            ui.painter().rect_filled(cr.shrink(10.0), 10.0, RELLENO);
+                            ui.painter().rect_filled(cr.shrink(10.0), 10.0, super::RELLENO());
                         }
                     }
                     if md.sonido.is_some() {

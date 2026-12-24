@@ -1,5 +1,5 @@
 //! Estado compartido entre la interfaz y la conexión con WhatsApp.
-//! Los chats se guardan en `chats.json` para tenerlos al volver a abrir la app.
+//! Los chats se guardan en disco (ver `almacen.rs`) para tenerlos al volver a abrir la app.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -8,8 +8,14 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-/// Máximo de mensajes que se guardan por chat (memoria y disco acotados).
-const MAX_MENSAJES: usize = 500;
+use crate::almacen::{self, Almacen};
+pub use crate::compartido::{Candado, Guarda, Mensajes};
+
+/// Mensajes que se guardan por chat (memoria y disco acotados). Pedir mensajes anteriores amplía el
+/// límite de ese chat (`Chat::limite`).
+const MAX_MENSAJES: usize = 1000;
+/// Tope absoluto al ir pidiendo mensajes anteriores.
+const TOPE_MENSAJES: usize = 20_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Fase {
@@ -61,6 +67,38 @@ pub struct Media {
     /// Miniatura grande de un enlace (se descifra con las claves "Link Thumbnail").
     #[serde(default)]
     pub miniatura_enlace: bool,
+    /// Forma de onda de una nota de voz (64 valores de 0 a 100).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ondas: Vec<u8>,
+    /// Ya no se puede descargar (el servidor lo borró y el teléfono no pudo reponerlo): no se
+    /// vuelve a intentar solo.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_disponible: bool,
+}
+
+impl Media {
+    /// Un archivo de ese tipo sin ningún dato todavía.
+    pub fn vacia(tipo: TipoMedia) -> Self {
+        Media {
+            tipo,
+            direct_path: String::new(),
+            media_key: String::new(),
+            file_enc_sha256: String::new(),
+            file_sha256: String::new(),
+            file_length: 0,
+            mimetype: String::new(),
+            ancho: 0,
+            alto: 0,
+            segundos: 0,
+            nombre: String::new(),
+            miniatura: false,
+            animado: false,
+            sonido: None,
+            miniatura_enlace: false,
+            ondas: Vec::new(),
+            no_disponible: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -104,6 +142,19 @@ pub struct Mensaje {
     /// Encuesta (pregunta, opciones, votos y resultados).
     #[serde(default)]
     pub encuesta: Option<crate::encuestas::Encuesta>,
+    /// Evento (nombre, fecha, lugar y quién asiste).
+    #[serde(default)]
+    pub evento: Option<crate::eventos::Evento>,
+    /// Mensaje temporal: cuándo desaparece (segundos Unix; 0 = nunca).
+    #[serde(default, skip_serializing_if = "es_cero")]
+    pub expira: i64,
+    /// Llegó pero todavía no se pudo descifrar ("Esperando el mensaje…").
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub esperando: bool,
+}
+
+fn es_cero(n: &i64) -> bool {
+    *n == 0
 }
 
 /// Vista previa de un enlace dentro de un mensaje.
@@ -168,7 +219,7 @@ impl Mensaje {
 pub struct Chat {
     pub id: String,
     pub nombre: Option<String>,
-    pub mensajes: Vec<Mensaje>,
+    pub mensajes: Mensajes,
     pub ultimo_ts: i64,
     pub no_leidos: u32,
     #[serde(default)]
@@ -177,6 +228,12 @@ pub struct Chat {
     pub fijado: bool,
     #[serde(default)]
     pub silenciado: bool,
+    /// Hasta cuándo está silenciado, en segundos (0 = siempre). Ver [`Chat::silenciar`].
+    #[serde(default)]
+    pub silencio_hasta: i64,
+    /// Las llamadas de este chat no suenan ni avisan (solo en este equipo).
+    #[serde(default)]
+    pub sin_llamadas: bool,
     /// Chat restringido (bloqueado con código secreto).
     #[serde(default)]
     pub bloqueado: bool,
@@ -189,6 +246,60 @@ pub struct Chat {
     pub descripcion: String,
     #[serde(default)]
     pub foto: String,
+    /// Canales: enlace para compartirlo.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub enlace: String,
+    /// Texto sin enviar ("Borrador: …" en la lista de chats).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub borrador: String,
+    /// Límite propio de mensajes guardados (0 = el normal). Crece al pedir mensajes anteriores.
+    #[serde(default)]
+    pub limite: usize,
+    /// Está en la lista de Favoritos.
+    #[serde(default)]
+    pub favorito: bool,
+    /// Mensajes temporales: duración en segundos (0 = desactivados).
+    #[serde(default)]
+    pub temporal: u32,
+    /// Estilo propio de este chat (fondo y color de burbuja).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estilo: Option<EstiloGuardado>,
+    /// Mensajes fijados arriba del chat (el más nuevo al final).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mensajes_fijados: Vec<Fijado>,
+}
+
+/// Una comunidad y sus grupos.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Comunidad {
+    pub jid: String,
+    pub nombre: String,
+    pub grupos: Vec<GrupoComunidad>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GrupoComunidad {
+    pub jid: String,
+    pub nombre: String,
+    pub miembros: u32,
+    /// El grupo de "Avisos" (solo escriben los administradores).
+    pub avisos: bool,
+}
+
+/// Un mensaje fijado y hasta cuándo (segundos Unix).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Fijado {
+    pub id: String,
+    pub hasta: i64,
+}
+
+/// "Estilo del chat" elegido por el usuario (colores RGBA).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EstiloGuardado {
+    pub fondo: [u8; 4],
+    pub burbuja: [u8; 4],
+    pub dibujos: bool,
+    pub indice: Option<usize>,
 }
 
 /// Info. de un contacto (panel "Info. del contacto").
@@ -212,6 +323,13 @@ pub struct InfoGrupo {
     /// Solo admins pueden enviar / editar info.
     pub solo_admins_envian: bool,
     pub solo_admins_editan: bool,
+    /// Los miembros (y no solo los admins) pueden añadir a otros, ver el enlace de invitación y mandar el
+    /// historial a quien entra.
+    pub miembros_anaden: bool,
+    pub miembros_enlace: bool,
+    pub miembros_historial: bool,
+    /// Un admin tiene que aprobar a quien quiera entrar.
+    pub aprobar: bool,
 }
 
 /// Canal del directorio ("Busca canales para seguir").
@@ -235,17 +353,26 @@ pub struct StickerFav {
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Datos {
+    /// Versión de los datos guardados (0 = antes de que existiera la cola de envíos).
+    #[serde(default)]
+    pub version: u32,
     /// Stickers favoritos (más recientes primero).
     #[serde(default)]
     pub stickers_favoritos: Vec<StickerFav>,
+    #[serde(default)]
     pub chats: HashMap<String, Chat>,
     /// jid -> nombre (agenda, push names).
+    #[serde(default)]
     pub nombres: HashMap<String, String>,
     /// Contactos guardados en la agenda del teléfono (jid @s.whatsapp.net).
     #[serde(default)]
     pub contactos: std::collections::HashSet<String>,
     /// jid@lid -> jid@s.whatsapp.net
+    #[serde(default)]
     pub lid_a_pn: HashMap<String, String>,
+    /// LID que el servidor no supo resolver -> cuándo se preguntó (no se insiste en cada conexión).
+    #[serde(default)]
+    pub lid_sin_resolver: HashMap<String, i64>,
     #[serde(default)]
     pub llamadas: Vec<Llamada>,
     /// Mi número (jid) y mi nombre.
@@ -260,6 +387,60 @@ pub struct Datos {
     /// sobre el local: el usuario escribe el mismo código que en su teléfono.
     #[serde(default)]
     pub codigo_telefono: Option<CodigoTelefono>,
+    /// Comunidades de las que formo parte.
+    #[serde(default)]
+    pub comunidades: Vec<Comunidad>,
+    /// Último estado visto de cada contacto (jid → id): los demás salen como "Reciente".
+    #[serde(default)]
+    pub estados_vistos: HashMap<String, String>,
+    /// Listas de chats hechas por el usuario (ver `listas.rs`).
+    #[serde(default)]
+    pub listas: Vec<crate::listas::Lista>,
+    /// El número de lista más alto que se ha visto (también de las borradas y las del sistema).
+    #[serde(default)]
+    pub ultima_lista: i64,
+    /// Contactos cuyos estados están silenciados.
+    #[serde(default)]
+    pub estados_silenciados: HashSet<String>,
+    /// Contraseña del "Bloqueo de aplicación" (solo su hash). La app arranca bloqueada si existe.
+    #[serde(default)]
+    pub bloqueo_app: Option<ClaveApp>,
+    /// Bloquear sola tras estos minutos sin usarla (0 = nunca).
+    #[serde(default)]
+    pub bloqueo_minutos: u32,
+    /// Última vez que se pidió al servidor la copia completa de archivados, fijados, etc.
+    #[serde(default)]
+    pub ultima_sincronizacion: i64,
+}
+
+/// Contraseña del bloqueo de la app: PBKDF2-HMAC-SHA512 con sal propia (nunca se guarda en claro).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ClaveApp {
+    sal: Vec<u8>,
+    iteraciones: u32,
+    hash: Vec<u8>,
+}
+
+impl ClaveApp {
+    pub fn nueva(clave: &str) -> Result<Self, String> {
+        let mut sal = vec![0u8; 16];
+        getrandom::fill(&mut sal).map_err(|e| format!("no se pudo proteger la contraseña: {e}"))?;
+        let iteraciones = 210_000;
+        let hash = Self::derivar(clave, &sal, iteraciones);
+        Ok(ClaveApp { sal, iteraciones, hash })
+    }
+
+    fn derivar(clave: &str, sal: &[u8], iteraciones: u32) -> Vec<u8> {
+        let mut h = vec![0u8; 64];
+        pbkdf2::pbkdf2_hmac::<sha2::Sha512>(clave.as_bytes(), sal, iteraciones, &mut h);
+        h
+    }
+
+    pub fn coincide(&self, clave: &str) -> bool {
+        let h = Self::derivar(clave, &self.sal, self.iteraciones);
+        // Comparación en tiempo constante.
+        h.len() == self.hash.len() && h.iter().zip(&self.hash).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
+    }
 }
 
 /// Código secreto de chats restringidos del teléfono: PBKDF2(código, sal, iteraciones) = `datos`.
@@ -413,6 +594,8 @@ pub struct Estado {
     pub directorio: Vec<CanalDirectorio>,
     /// Chats a los que ya se pidió historial en esta sesión.
     pub historial_pedido: HashSet<String>,
+    /// Chats de los que se espera la respuesta a "obtener mensajes anteriores".
+    pub anteriores_pedidos: HashSet<String>,
     pub info_contactos: HashMap<String, InfoContacto>,
     pub info_grupos: HashMap<String, InfoGrupo>,
     /// jid -> "en línea" | "escribiendo…" | "grabando audio…" | "últ. vez hoy a la(s) 3:25 p.m."
@@ -420,9 +603,19 @@ pub struct Estado {
     /// Ajustes de privacidad: ajuste -> valor (ver Comando::CambiarPrivacidad).
     pub privacidad: HashMap<String, String>,
     pub bloqueados: Vec<String>,
+    /// Enlaces de invitación ya pedidos (grupo → enlace).
+    pub enlaces_grupo: HashMap<String, String>,
+    /// La ventana tiene el foco (lo actualiza la interfaz): con la ventana detrás, los mensajes del
+    /// chat abierto también cuentan como no leídos.
+    pub enfocada: bool,
+    /// "Bloqueo de aplicación": se está mostrando la pantalla de contraseña.
+    pub bloqueada: bool,
 }
 
-pub type Compartido = Arc<Mutex<Estado>>;
+pub type Compartido = Arc<Candado<Estado>>;
+
+/// Versión actual de `Datos::version`.
+const VERSION_DATOS: u32 = 1;
 
 static CTX: OnceLock<egui::Context> = OnceLock::new();
 /// El estado compartido, para hilos sueltos que solo necesitan dejar un aviso.
@@ -444,6 +637,14 @@ pub fn registrar_ctx(ctx: egui::Context) {
     let _ = CTX.set(ctx);
 }
 
+/// Copia un texto al portapapeles desde cualquier hilo.
+pub fn copiar(texto: String) {
+    if let Some(c) = CTX.get() {
+        c.copy_text(texto);
+        c.request_repaint();
+    }
+}
+
 /// Pide a la interfaz que se redibuje (llamado desde el hilo de red).
 pub fn redibujar() {
     if let Some(c) = CTX.get() {
@@ -453,20 +654,32 @@ pub fn redibujar() {
 
 /// Carpeta común de la app (tema, lista de cuentas). La cuenta 1 guarda aquí sus datos.
 pub fn dir_base() -> PathBuf {
-    let d = dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("whatsapp-rust-nativo");
-    let _ = std::fs::create_dir_all(&d);
-    d
+    static BASE: OnceLock<PathBuf> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let d = if crate::demo::activo() {
+            crate::demo::dir()
+        } else {
+            dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("whatsapp-rust-nativo")
+        };
+        let _ = std::fs::create_dir_all(&d);
+        almacen::proteger_carpeta(&d);
+        d
+    })
+    .clone()
 }
 
 /// Carpeta de datos de la cuenta activa (sesion.db, chats.json).
 /// Cuenta 1 = `dir_base()` (compatibilidad); las demás en `dir_base()/cuentas/<n>/`.
 pub fn dir_datos() -> PathBuf {
-    let n = cuenta_activa();
-    let d = if n <= 1 { dir_base() } else { dir_base().join("cuentas").join(n.to_string()) };
-    let _ = std::fs::create_dir_all(&d);
-    d
+    static DATOS: OnceLock<PathBuf> = OnceLock::new();
+    DATOS
+        .get_or_init(|| {
+            let n = cuenta_activa();
+            let d = if n <= 1 { dir_base() } else { dir_base().join("cuentas").join(n.to_string()) };
+            let _ = std::fs::create_dir_all(&d);
+            d
+        })
+        .clone()
 }
 
 // ---------------------------------------------------------------------------
@@ -623,13 +836,55 @@ pub fn eliminar_cuenta(id: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// Al cerrar sesión: las copias de versiones anteriores, los archivos apartados o a medio escribir y la
+/// caché de la cuenta que se va (`archivos`, los que dio [`Estado::olvidar_cuenta`]).
+pub fn borrar_restos_de_cuenta(archivos: Vec<PathBuf>) {
+    registrar_cuenta("", "");
+    let dir = dir_datos();
+    for d in [dir.clone(), dir.join("chats")] {
+        for f in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let n = f.file_name().to_string_lossy().to_string();
+            if n == "chats.json.anterior" || n.contains(".danado-") || n.ends_with(".tmp") {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
+    }
+    for a in archivos {
+        let _ = std::fs::remove_file(a);
+    }
+    // La caché es común a todas las cuentas de este equipo: solo se vacía entera si no hay otra.
+    if listar_cuentas().iter().any(|c| !c.jid.is_empty()) {
+        return;
+    }
+    for sub in ["media", "miniaturas", "avatares", "paginas", "pegadas", "grabaciones", "enviar"] {
+        for f in std::fs::read_dir(dir_cache(sub)).into_iter().flatten().flatten() {
+            let r = f.path();
+            let _ = if r.is_dir() { std::fs::remove_dir_all(r) } else { std::fs::remove_file(r) };
+        }
+    }
+}
+
 /// Subcarpeta de caché (`media`, `miniaturas`, `avatares`).
 pub fn dir_cache(sub: &str) -> PathBuf {
-    let d = dirs::cache_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("whatsapp-rust-nativo")
-        .join(sub);
-    let _ = std::fs::create_dir_all(&d);
+    static RAIZ: OnceLock<PathBuf> = OnceLock::new();
+    // Se llama muchas veces por cuadro: cada subcarpeta se crea una sola vez por ejecución.
+    static CREADAS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let raiz = RAIZ.get_or_init(|| {
+        let r = if crate::demo::activo() {
+            crate::demo::dir().join("cache")
+        } else {
+            dirs::cache_dir().unwrap_or_else(|| PathBuf::from(".")).join("whatsapp-rust-nativo")
+        };
+        let _ = std::fs::create_dir_all(&r);
+        almacen::proteger_carpeta(&r);
+        r
+    });
+    let d = raiz.join(sub);
+    let mut c = CREADAS.lock().unwrap_or_else(|e| e.into_inner());
+    if !c.iter().any(|x| x == sub) {
+        let _ = std::fs::create_dir_all(&d);
+        c.push(sub.to_string());
+    }
     d
 }
 
@@ -648,18 +903,89 @@ pub fn ruta_avatar(jid: &str) -> PathBuf {
     dir_cache("avatares").join(format!("{}.jpg", seguro(jid)))
 }
 
-fn ruta_chats() -> PathBuf {
-    dir_datos().join("chats.json")
+/// Quien escribe los chats en disco. Orden de candados: primero este y luego el del estado.
+static ALMACEN: Mutex<Option<Almacen>> = Mutex::new(None);
+
+/// Guarda en disco lo que haya cambiado (los archivos se escriben sin bloquear la interfaz).
+pub fn guardar(estado: &Compartido) {
+    let mut a = ALMACEN.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(a) = a.as_mut() else { return };
+    let pendiente = {
+        let mut e = estado.lock().unwrap();
+        if !e.sucio {
+            return;
+        }
+        e.sucio = false;
+        a.preparar(&mut e.datos)
+    };
+    if let Err(err) = a.escribir(pendiente) {
+        log::error!("no se pudieron guardar los chats: {err}");
+        estado.lock().unwrap().sucio = true;
+    }
+}
+
+/// Hilo que guarda los cambios cada pocos segundos.
+pub fn iniciar_guardado(estado: Compartido) {
+    let r = std::thread::Builder::new().name("guardado".into()).spawn(move || {
+        let mut vueltas = 0u64;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            // Código secreto de chats restringidos del teléfono (llega por app state).
+            if let Some(c) = CodigoTelefono::desde_libreria_si_cambio() {
+                let mut e = estado.lock().unwrap();
+                if e.datos.codigo_telefono.as_ref() != Some(&c) {
+                    log::info!("guardado el código de chats restringidos del teléfono");
+                    e.datos.codigo_telefono = Some(c);
+                    e.sucio = true;
+                }
+            }
+            // Silencios con fecha: se mira sin pedir los datos para modificar (casi nunca hay nada).
+            {
+                let ahora = chrono::Utc::now().timestamp();
+                let mut e = estado.lock().unwrap();
+                if e.datos.chats.values().any(|c| c.silencio_vencido(ahora)) && e.quitar_silencios_vencidos(ahora) {
+                    redibujar();
+                }
+            }
+            // Mensajes temporales vencidos: se revisa una vez por minuto.
+            vueltas += 1;
+            if vueltas % 20 == 1 {
+                let ahora = chrono::Utc::now().timestamp();
+                let hay = |e: &Estado| e.datos.chats.values().any(|c| c.mensajes.iter().any(|m| m.expira > 0 && m.expira <= ahora && !m.destacado));
+                let mut e = estado.lock().unwrap();
+                if hay(&e) {
+                    e.quitar_vencidos(ahora);
+                    redibujar();
+                }
+            }
+            guardar(&estado);
+        }
+    });
+    if let Err(e) = r {
+        log::error!("no se pudo crear el hilo de guardado: {e}");
+    }
 }
 
 impl Estado {
     pub fn cargar() -> Compartido {
-        let mut datos: Datos = std::fs::read(ruta_chats())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let (almacen, mut datos, aviso) = Almacen::abrir(&dir_datos());
+        *ALMACEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(almacen);
+        if crate::demo::activo() && !crate::demo::con_carpeta() {
+            datos = crate::demo::datos();
+        }
+        let version = datos.version;
         migrar(&mut datos);
-        Arc::new(Mutex::new(Estado {
+        let mut e = Estado::nuevo(datos);
+        e.sucio = version != e.datos.version;
+        e.aviso = aviso;
+        // Con contraseña puesta la app siempre arranca bloqueada.
+        e.bloqueada = e.datos.bloqueo_app.is_some();
+        Arc::new(Candado::new(e))
+    }
+
+    /// Estado inicial (sin conexión) con unos datos.
+    pub fn nuevo(datos: Datos) -> Self {
+        Estado {
             fase: Fase::Conectando,
             datos,
             abierto: None,
@@ -675,28 +1001,66 @@ impl Estado {
             codigo_vinculacion: None,
             directorio: Vec::new(),
             historial_pedido: HashSet::new(),
+            anteriores_pedidos: HashSet::new(),
             info_contactos: HashMap::new(),
             info_grupos: HashMap::new(),
             presencias: HashMap::new(),
             privacidad: HashMap::new(),
             bloqueados: Vec::new(),
-        }))
+            enlaces_grupo: HashMap::new(),
+            enfocada: true,
+            bloqueada: false,
+        }
     }
 
-    pub fn guardar_si_hace_falta(&mut self) {
-        if !self.sucio {
-            return;
-        }
-        self.sucio = false;
-        match serde_json::to_vec(&self.datos) {
-            Ok(b) => {
-                let tmp = ruta_chats().with_extension("json.tmp");
-                if std::fs::write(&tmp, b).is_ok() {
-                    let _ = std::fs::rename(tmp, ruta_chats());
-                }
+    /// La sesión se cerró: como en WhatsApp Web, en este equipo no queda nada de la cuenta (en el teléfono
+    /// sigue todo). Los chats del disco los quita el próximo guardado; lo que devuelve (sus archivos en la
+    /// caché) hay que pasárselo a [`borrar_restos_de_cuenta`].
+    #[must_use]
+    pub fn olvidar_cuenta(&mut self) -> Vec<PathBuf> {
+        let archivos = self.archivos_en_cache();
+        let nuevo = Estado::nuevo(Datos { version: VERSION_DATOS, ..Default::default() });
+        let viejo = std::mem::replace(self, nuevo);
+        self.enfocada = viejo.enfocada;
+        self.aviso = viejo.aviso;
+        self.sucio = true;
+        archivos
+    }
+
+    /// Dónde está (si se bajó) todo lo de esta cuenta: fotos, audios, miniaturas y fotos de perfil.
+    fn archivos_en_cache(&self) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = self.datos.contactos.iter().map(|j| ruta_avatar(j)).collect();
+        for c in self.datos.chats.values() {
+            v.push(ruta_avatar(&c.id));
+            for m in c.mensajes.iter() {
+                v.push(ruta_miniatura(&m.id));
+                v.extend(m.media.as_ref().map(|md| crate::media::ruta_cache(&m.id, md)));
             }
-            Err(e) => log::error!("No se pudieron guardar los chats: {e}"),
         }
+        v
+    }
+
+    /// Quita los mensajes temporales que ya vencieron (los destacados se conservan, como en WhatsApp).
+    pub fn quitar_vencidos(&mut self, ahora: i64) {
+        let vencido = |m: &Mensaje| m.expira > 0 && m.expira <= ahora && !m.destacado;
+        for c in self.datos.chats.values_mut() {
+            if c.mensajes.iter().any(vencido) {
+                c.mensajes.retain(|m| !vencido(m));
+                self.sucio = true;
+            }
+        }
+    }
+
+    /// Los silencios con fecha ("8 horas") se acaban solos. Devuelve si cambió algo.
+    pub fn quitar_silencios_vencidos(&mut self, ahora: i64) -> bool {
+        if !self.datos.chats.values().any(|c| c.silencio_vencido(ahora)) {
+            return false;
+        }
+        for c in self.datos.chats.values_mut().filter(|c| c.silencio_vencido(ahora)) {
+            c.silenciar(0);
+        }
+        self.sucio = true;
+        true
     }
 
     /// Convierte un jid @lid en su número de teléfono si lo conocemos.
@@ -730,6 +1094,11 @@ impl Estado {
                 }
                 if let Some(n) = self.datos.nombres.get(lid).cloned() {
                     self.datos.nombres.entry(pn.into()).or_insert(n);
+                }
+                for l in &mut self.datos.listas {
+                    if l.chats.remove(lid) {
+                        l.chats.insert(pn.into());
+                    }
                 }
             }
             self.sucio = true;
@@ -780,7 +1149,8 @@ impl Estado {
             return;
         }
         let jid = self.normalizar(jid);
-        if fuerte || !self.datos.nombres.contains_key(&jid) {
+        let actual = self.datos.nombres.get(&jid);
+        if actual.is_none() || (fuerte && actual.is_some_and(|a| a != nombre)) {
             self.datos.nombres.insert(jid, nombre.to_string());
             self.sucio = true;
         }
@@ -813,13 +1183,30 @@ impl Estado {
         })
     }
 
+    /// Otro dispositivo marcó el chat como leído (o no leído) cuando lo último que tenía era de `hasta`. Lo
+    /// que llegó después sigue sin leer: cada sincronización completa repite acciones que pueden ser de hace
+    /// meses (`repetida`).
+    pub fn leido_en_otro(&mut self, chat: &str, hasta: i64, leido: bool, repetida: bool) {
+        let chat = self.normalizar(chat);
+        let Some(c) = self.datos.chats.get(&chat) else { return };
+        let despues = c.mensajes.iter().rev().take_while(|m| m.ts > hasta).filter(|m| !m.de_mi).count() as u32;
+        let n = match leido {
+            true => c.no_leidos.min(despues),
+            false if repetida || despues > 0 => c.no_leidos,
+            false => c.no_leidos.max(1),
+        };
+        if n != c.no_leidos {
+            self.chat_mut(&chat).no_leidos = n;
+        }
+    }
+
     /// Añade un mensaje a un chat. `contar` suma a no leídos si el chat no está abierto.
     pub fn agregar(&mut self, jid: &str, m: Mensaje, contar: bool) {
         let jid = self.normalizar(jid);
-        let abierto = self.abierto.as_deref() == Some(jid.as_str());
+        let viendolo = self.enfocada && self.abierto.as_deref() == Some(jid.as_str());
         let de_mi = m.de_mi;
         let chat = self.chat_mut(&jid);
-        if insertar(chat, m) && contar && !de_mi && !abierto {
+        if insertar(chat, m) && contar && !de_mi && !viendolo {
             chat.no_leidos += 1;
         }
     }
@@ -868,13 +1255,20 @@ impl Estado {
     /// Marca mis mensajes como enviados/entregados/leídos (nunca baja de nivel).
     pub fn subir_envio(&mut self, chat: &str, ids: &[String], nivel: u8) {
         let chat = self.normalizar(chat);
-        if let Some(c) = self.datos.chats.get_mut(&chat) {
-            for m in c.mensajes.iter_mut().rev().take(300) {
-                if m.de_mi && ids.iter().any(|i| *i == m.id) && m.envio < nivel {
-                    m.envio = nivel;
-                    self.sucio = true;
-                }
-            }
+        let Some(c) = self.datos.chats.get_mut(&chat) else { return };
+        let n = c.mensajes.len();
+        // Se buscan sin pedir los mensajes para modificar: si no hay cambio, no se toca nada.
+        let cuales: Vec<usize> = (n.saturating_sub(300)..n)
+            .filter(|&i| {
+                let m = &c.mensajes[i];
+                m.de_mi && m.envio < nivel && ids.contains(&m.id)
+            })
+            .collect();
+        for i in cuales {
+            let m = &mut c.mensajes[i];
+            m.envio = nivel;
+            m.fallido = false;
+            self.sucio = true;
         }
     }
 
@@ -891,58 +1285,145 @@ impl Estado {
 /// Inserta en orden cronológico evitando duplicados. Devuelve si era nuevo.
 fn insertar(chat: &mut Chat, m: Mensaje) -> bool {
     if !m.id.is_empty() {
-        if let Some(x) = chat.mensajes.iter_mut().rev().take(MAX_MENSAJES).find(|x| x.id == m.id) {
-            // Ya existe: completamos lo que le falte (p. ej. mensajes viejos sin los datos de la foto).
-            let trae_sonido = m.media.as_ref().is_some_and(|n| n.sonido.is_some())
-                && x.media.as_ref().is_some_and(|v| v.sonido.is_none());
-            if (x.media.is_none() || trae_sonido) && m.media.is_some() {
-                x.media = m.media;
-                x.texto = m.texto;
-            }
-            if x.cita.is_none() {
-                x.cita = m.cita;
-            }
-            x.envio = x.envio.max(m.envio);
-            x.reenviado = x.reenviado.max(m.reenviado);
-            // Vista previa: la nueva gana si la vieja no existía o no tenía miniatura grande.
-            if m.enlace.is_some() && x.enlace.as_ref().is_none_or(|v| v.hq.is_none()) {
-                x.enlace = m.enlace.clone();
-            }
-            if x.autor.is_empty() {
-                x.autor = m.autor;
-                x.autor_jid = m.autor_jid;
+        if let Some(i) = chat.mensajes.iter().rposition(|x| x.id == m.id) {
+            // El mismo id de otra persona no puede ser el mismo mensaje: es alguien intentando cambiar lo
+            // que escribió otro.
+            if mismo_autor(&chat.mensajes[i], &m) {
+                completar(chat, i, m);
+            } else {
+                log::warn!("se ignoró un mensaje con el id de otro: {}", m.id);
             }
             return false;
         }
     }
+    let limite = chat.limite();
+    // Más viejo que todo lo guardado y ya no cabe: no se guarda (se pide al subir en el chat).
+    if chat.mensajes.len() >= limite && chat.mensajes.first().is_some_and(|p| m.ts < p.ts) {
+        return false;
+    }
     chat.ultimo_ts = chat.ultimo_ts.max(m.ts);
     let pos = chat.mensajes.partition_point(|x| x.ts <= m.ts);
-    chat.mensajes.insert(pos, m);
-    if chat.mensajes.len() > MAX_MENSAJES {
-        let sobra = chat.mensajes.len() - MAX_MENSAJES;
-        chat.mensajes.drain(..sobra);
+    let v: &mut Vec<Mensaje> = &mut chat.mensajes;
+    v.insert(pos, m);
+    if v.len() > limite {
+        let sobra = v.len() - limite;
+        v.drain(..sobra);
     }
     true
+}
+
+/// ¿Pueden ser del mismo autor? Uno puede venir con su número y otro con su LID (o sin autor, de versiones
+/// viejas): entonces no se sabe y se acepta.
+fn mismo_autor(a: &Mensaje, b: &Mensaje) -> bool {
+    if a.de_mi != b.de_mi {
+        return false;
+    }
+    let servidor = |j: &str| j.split('@').nth(1).map(str::to_string);
+    a.de_mi || a.autor_jid.is_empty() || b.autor_jid.is_empty() || a.autor_jid == b.autor_jid || servidor(&a.autor_jid) != servidor(&b.autor_jid)
+}
+
+/// El mensaje ya estaba: se completa lo que le falte (p. ej. mensajes viejos sin los datos de la
+/// foto). Solo se modifica si de verdad aporta algo.
+fn completar(chat: &mut Chat, i: usize, m: Mensaje) {
+    let x = &chat.mensajes[i];
+    if x.esperando && !m.esperando {
+        // Por fin se pudo descifrar: ocupa el sitio del aviso "Esperando el mensaje…".
+        chat.mensajes[i] = Mensaje { ts: x.ts, ..m };
+        return;
+    }
+    let trae_sonido = m.media.as_ref().is_some_and(|n| n.sonido.is_some()) && x.media.as_ref().is_some_and(|v| v.sonido.is_none());
+    // Un archivo que no se podía bajar y ahora llega con otra ruta o clave merece otro intento.
+    let renovada = matches!((&x.media, &m.media), (Some(v), Some(n)) if v.no_disponible && (v.direct_path != n.direct_path || v.media_key != n.media_key));
+    let poner_media = (x.media.is_none() || trae_sonido || renovada) && m.media.is_some() && !x.eliminado;
+    let poner_cita = x.cita.is_none() && m.cita.is_some();
+    // Vista previa: la nueva gana si la vieja no existía o no tenía miniatura grande.
+    let poner_enlace = m.enlace.is_some() && x.enlace.as_ref().is_none_or(|v| v.hq.is_none());
+    let poner_autor = x.autor.is_empty() && !m.autor.is_empty();
+    let poner_encuesta = x.encuesta.is_none() && m.encuesta.is_some();
+    let poner_evento = x.evento.is_none() && m.evento.is_some();
+    let sube = m.envio > x.envio || m.reenviado > x.reenviado;
+    if !(poner_media || poner_cita || poner_enlace || poner_autor || poner_encuesta || poner_evento || sube) {
+        return;
+    }
+    let x = &mut chat.mensajes[i];
+    if poner_media {
+        x.media = m.media;
+        x.texto = m.texto;
+    }
+    if poner_cita {
+        x.cita = m.cita;
+    }
+    if m.envio > x.envio {
+        x.envio = m.envio;
+        x.fallido = false;
+    }
+    x.reenviado = x.reenviado.max(m.reenviado);
+    if poner_enlace {
+        x.enlace = m.enlace;
+    }
+    if poner_autor {
+        x.autor = m.autor;
+        x.autor_jid = m.autor_jid;
+    }
+    if poner_encuesta {
+        x.encuesta = m.encuesta;
+    }
+    if poner_evento {
+        x.evento = m.evento;
+    }
+}
+
+impl Chat {
+    /// Cuántos mensajes se guardan de este chat.
+    pub fn limite(&self) -> usize {
+        self.limite.clamp(MAX_MENSAJES, TOPE_MENSAJES)
+    }
+
+    /// Deja sitio para `n` mensajes más antiguos (el usuario los pidió).
+    pub fn ampliar_limite(&mut self, n: usize) {
+        self.limite = (self.mensajes.len() + n).clamp(MAX_MENSAJES, TOPE_MENSAJES);
+    }
+
+    /// Todo lo que se guarda aparte de los mensajes (para saber si hay que reescribir el archivo).
+    pub fn huella(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        (&self.id, &self.nombre, self.ultimo_ts, self.no_leidos, self.archivado, self.fijado, self.silenciado, self.bloqueado).hash(h);
+        (self.verificado, self.seguidores, &self.descripcion, &self.foto, &self.borrador, self.limite).hash(h);
+        (self.favorito, self.temporal, &self.estilo, &self.mensajes_fijados).hash(h);
+        (self.silencio_hasta, self.sin_llamadas, &self.enlace).hash(h);
+    }
+
+    /// Silencia el chat hasta `hasta` (segundos): 0 = quitar el silencio, negativo = para siempre.
+    pub fn silenciar(&mut self, hasta: i64) {
+        self.silenciado = hasta < 0 || hasta > chrono::Utc::now().timestamp();
+        self.silencio_hasta = if self.silenciado { hasta.max(0) } else { 0 };
+    }
+
+    fn silencio_vencido(&self, ahora: i64) -> bool {
+        self.silenciado && self.silencio_hasta > 0 && self.silencio_hasta <= ahora
+    }
 }
 
 impl Chat {
     /// ¿Tiene mensajes de media guardados sin sus datos (versión vieja)?
     pub fn tiene_media_vieja(&self) -> bool {
         const VIEJAS: [&str; 5] = ["📷 Foto", "🎥 Video", "🎤 Mensaje de voz", "📄", "Sticker"];
-        self.mensajes
-            .iter()
-            .rev()
-            .take(200)
-            .any(|m| {
-                (m.media.is_none() && VIEJAS.iter().any(|v| m.texto.starts_with(v)))
-                    // Enlaces guardados antes de que existiera la vista previa.
-                    || (m.enlace.is_none() && m.media.is_none() && m.texto.contains("https://"))
-            })
+        self.mensajes.iter().rev().take(200).any(|m| m.media.is_none() && VIEJAS.iter().any(|v| m.texto.starts_with(v)))
     }
 }
 
-/// Arregla mensajes guardados por versiones anteriores de la app.
+/// Arregla datos guardados por versiones anteriores de la app.
 fn migrar(datos: &mut Datos) {
+    // La clave del mapa manda sobre el id guardado dentro del chat.
+    for (k, c) in &mut datos.chats {
+        if c.id != *k {
+            c.id = k.clone();
+        }
+    }
+    if datos.version >= VERSION_DATOS {
+        return;
+    }
+    datos.version = VERSION_DATOS;
     const ETIQUETAS: [(&str, &str); 7] = [
         ("[Foto]", "📷 Foto"),
         ("[Video]", "🎥 Video"),
@@ -953,7 +1434,7 @@ fn migrar(datos: &mut Datos) {
         ("[Contacto]", "👤 Contacto"),
     ];
     for c in datos.chats.values_mut() {
-        for m in &mut c.mensajes {
+        for m in c.mensajes.iter_mut() {
             if m.media.is_none() {
                 for (viejo, nuevo) in ETIQUETAS {
                     if let Some(resto) = m.texto.strip_prefix(viejo) {
@@ -962,7 +1443,8 @@ fn migrar(datos: &mut Datos) {
                     }
                 }
             }
-            // Antes no se guardaba el estado de envío: lo que está guardado ya se envió.
+            // Antes no se guardaba el estado de envío: lo que está guardado ya se envió. (Desde la
+            // versión 1, envío 0 significa "en cola": se manda al volver la conexión.)
             if m.de_mi && m.envio == 0 && !m.fallido {
                 m.envio = 1;
             }
@@ -981,8 +1463,10 @@ impl Estado {
     /// Un mensaje de un chat por su id (para modificarlo). Marca el estado como sucio.
     pub fn mensaje_mut(&mut self, chat: &str, id: &str) -> Option<&mut Mensaje> {
         let chat = self.normalizar(chat);
+        let c = self.datos.chats.get_mut(&chat)?;
+        let i = c.mensajes.iter().rposition(|m| m.id == id)?;
         self.sucio = true;
-        self.datos.chats.get_mut(&chat)?.mensajes.iter_mut().rev().find(|m| m.id == id)
+        c.mensajes.get_mut(i)
     }
 
     /// Pone (o quita, si `emoji` está vacío) la reacción de `quien` ("" = yo) a un mensaje.
@@ -1004,6 +1488,9 @@ impl Estado {
         m.texto.clear();
         m.media = None;
         m.cita = None;
+        m.enlace = None;
+        m.encuesta = None;
+        m.evento = None;
         m.reacciones.clear();
         true
     }
@@ -1029,10 +1516,10 @@ impl Estado {
     pub fn quitar_mensaje(&mut self, chat: &str, id: &str) -> bool {
         let chat = self.normalizar(chat);
         let Some(c) = self.datos.chats.get_mut(&chat) else { return false };
-        let antes = c.mensajes.len();
-        c.mensajes.retain(|m| m.id != id);
+        let Some(i) = c.mensajes.iter().rposition(|m| m.id == id) else { return false };
+        c.mensajes.remove(i);
         self.sucio = true;
-        c.mensajes.len() != antes
+        true
     }
 
     /// Vacía un chat: borra los mensajes con fecha <= `hasta` (i64::MAX = todos).
@@ -1073,7 +1560,7 @@ impl Estado {
     }
 }
 
-/// "+57 333 7229344" como lo muestra WhatsApp (formato colombiano; el resto, +CC número).
+/// "+57 300 1234567" como lo muestra WhatsApp (formato colombiano; el resto, +CC número).
 pub fn formatear_numero(n: &str) -> String {
     if n.len() == 12 && n.starts_with("57") {
         return format!("+57 {} {}", &n[2..5], &n[5..]);
@@ -1082,4 +1569,198 @@ pub fn formatear_numero(n: &str) -> String {
         return format!("+1 {} {} {}", &n[1..4], &n[4..7], &n[7..]);
     }
     format!("+{n}")
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    const J: &str = "1@s.whatsapp.net";
+
+    fn m(id: &str, ts: i64) -> Mensaje {
+        Mensaje { id: id.into(), texto: id.into(), ts, ..Default::default() }
+    }
+
+    fn ids(e: &Estado) -> Vec<&str> {
+        e.datos.chats[J].mensajes.iter().map(|m| m.id.as_str()).collect()
+    }
+
+    #[test]
+    fn ordena_y_no_repite() {
+        let mut e = Estado::nuevo(Datos::default());
+        for (id, ts) in [("b", 2), ("a", 1), ("c", 3), ("b", 2)] {
+            e.agregar(J, m(id, ts), true);
+        }
+        assert_eq!(ids(&e), ["a", "b", "c"]);
+        assert_eq!(e.datos.chats[J].no_leidos, 3, "el repetido no suma");
+    }
+
+    #[test]
+    fn nadie_cambia_el_mensaje_de_otro_usando_su_id() {
+        let mut e = Estado::nuevo(Datos::default());
+        const G: &str = "9@g.us";
+        let de = |autor: &str, texto: &str, foto: bool| Mensaje {
+            id: "A".into(),
+            autor_jid: autor.into(),
+            texto: texto.into(),
+            ts: 5,
+            media: foto.then(|| Media::vacia(TipoMedia::Imagen)),
+            ..Default::default()
+        };
+        e.agregar(G, de("1@s.whatsapp.net", "lo que dije", false), true);
+        e.agregar(G, de("2@s.whatsapp.net", "lo que nunca dijo", true), true);
+        let x = e.mensaje(G, "A").unwrap();
+        assert!(x.texto == "lo que dije" && x.media.is_none());
+        // El propio autor sí lo completa (también si llega con su LID, que aún no se conoce).
+        e.agregar(G, de("77@lid", "📷 Foto", true), true);
+        assert!(e.mensaje(G, "A").unwrap().media.is_some());
+        assert_eq!(e.datos.chats[G].mensajes.len(), 1);
+    }
+
+    #[test]
+    fn el_silencio_con_fecha_se_acaba_solo() {
+        let mut e = Estado::nuevo(Datos::default());
+        let ahora = chrono::Utc::now().timestamp();
+        e.chat_mut("a@g.us").silenciar(ahora + 8 * 3600);
+        e.chat_mut("b@g.us").silenciar(-1);
+        e.chat_mut("c@g.us").silenciar(ahora - 10);
+        let s = |e: &Estado, id: &str| (e.datos.chats[id].silenciado, e.datos.chats[id].silencio_hasta);
+        assert_eq!(s(&e, "a@g.us"), (true, ahora + 8 * 3600));
+        assert_eq!(s(&e, "b@g.us"), (true, 0));
+        assert_eq!(s(&e, "c@g.us"), (false, 0), "ya había vencido");
+        assert!(!e.quitar_silencios_vencidos(ahora + 3600));
+        assert!(e.quitar_silencios_vencidos(ahora + 9 * 3600));
+        assert_eq!(s(&e, "a@g.us"), (false, 0));
+        assert!(e.datos.chats["b@g.us"].silenciado, "\"siempre\" no se acaba");
+    }
+
+    #[test]
+    fn una_accion_vieja_no_toca_los_no_leidos_nuevos() {
+        let mut e = Estado::nuevo(Datos::default());
+        for (id, ts) in [("a", 100), ("b", 200), ("c", 300)] {
+            e.agregar(J, m(id, ts), true);
+        }
+        let n = |e: &Estado| e.datos.chats[J].no_leidos;
+        assert_eq!(n(&e), 3);
+        // Hace tiempo lo marqué como leído en el teléfono; después llegaron dos.
+        e.leido_en_otro(J, 100, true, true);
+        assert_eq!(n(&e), 2);
+        e.leido_en_otro(J, 50, true, true);
+        assert_eq!(n(&e), 2, "nunca suma");
+        // Lo leo ahora en el teléfono.
+        e.leido_en_otro(J, 300, true, false);
+        assert_eq!(n(&e), 0);
+        // Un "marcar como no leído" repetido no resucita un chat ya visto; uno de ahora sí.
+        e.leido_en_otro(J, 300, false, true);
+        assert_eq!(n(&e), 0);
+        e.leido_en_otro(J, 300, false, false);
+        assert_eq!(n(&e), 1);
+    }
+
+    #[test]
+    fn cerrar_sesion_no_deja_nada() {
+        let mut e = Estado::nuevo(Datos { yo: J.into(), version: VERSION_DATOS, ..Default::default() });
+        e.agregar(J, m("a", 1), true);
+        e.abierto = Some(J.into());
+        e.presencias.insert(J.into(), "en línea".into());
+        let archivos = e.olvidar_cuenta();
+        assert!(archivos.contains(&ruta_avatar(J)) && archivos.contains(&ruta_miniatura("a")), "también lo suyo de la caché");
+        assert!(e.datos.chats.is_empty() && e.datos.yo.is_empty() && e.abierto.is_none() && e.presencias.is_empty());
+        assert_eq!(e.datos.version, VERSION_DATOS, "lo que se escriba después sin conexión sigue en cola");
+        assert!(e.sucio);
+    }
+
+    #[test]
+    fn no_leidos_segun_el_foco() {
+        let mut e = Estado::nuevo(Datos::default());
+        e.abierto = Some(J.into());
+        e.agregar(J, m("a", 1), true);
+        assert_eq!(e.datos.chats[J].no_leidos, 0, "lo estoy viendo");
+        e.enfocada = false;
+        e.agregar(J, m("b", 2), true);
+        assert_eq!(e.datos.chats[J].no_leidos, 1, "la ventana está detrás");
+    }
+
+    #[test]
+    fn el_limite_quita_los_viejos_y_se_puede_ampliar() {
+        let mut e = Estado::nuevo(Datos::default());
+        for i in 0..MAX_MENSAJES as i64 + 10 {
+            e.agregar(J, m(&format!("m{i}"), 100 + i), false);
+        }
+        assert_eq!(e.datos.chats[J].mensajes.len(), MAX_MENSAJES);
+        assert_eq!(ids(&e)[0], "m10");
+        // Uno más viejo que todo no cabe…
+        e.agregar(J, m("viejo", 1), false);
+        assert_eq!(ids(&e)[0], "m10");
+        // …hasta que se piden mensajes anteriores.
+        e.chat_mut(J).ampliar_limite(50);
+        e.agregar(J, m("viejo", 1), false);
+        assert_eq!(ids(&e)[0], "viejo");
+    }
+
+    #[test]
+    fn el_mensaje_que_faltaba_ocupa_su_sitio() {
+        let mut e = Estado::nuevo(Datos::default());
+        e.agregar(J, Mensaje { esperando: true, ..m("x", 5) }, true);
+        e.agregar(J, m("y", 6), true);
+        e.agregar(J, Mensaje { texto: "por fin".into(), ..m("x", 9) }, true);
+        let c = &e.datos.chats[J];
+        assert_eq!((c.mensajes[0].texto.as_str(), c.mensajes[0].esperando, c.mensajes[0].ts), ("por fin", false, 5));
+        assert_eq!((c.mensajes.len(), c.no_leidos), (2, 2));
+    }
+
+    #[test]
+    fn lo_repetido_no_cuenta_como_cambio() {
+        let mut e = Estado::nuevo(Datos::default());
+        e.agregar(J, m("a", 1), false);
+        let rev = e.datos.chats[J].mensajes.rev();
+        e.agregar(J, m("a", 1), false);
+        e.subir_envio(J, &["a".into()], 2);
+        assert_eq!(e.datos.chats[J].mensajes.rev(), rev, "no se vuelve a guardar ni a medir");
+    }
+
+    #[test]
+    fn temporales_vencidos_menos_destacados() {
+        let mut e = Estado::nuevo(Datos::default());
+        e.agregar(J, Mensaje { expira: 10, ..m("a", 1) }, false);
+        e.agregar(J, Mensaje { expira: 10, destacado: true, ..m("b", 2) }, false);
+        e.agregar(J, Mensaje { expira: 99, ..m("c", 3) }, false);
+        e.agregar(J, m("d", 4), false);
+        e.quitar_vencidos(50);
+        assert_eq!(ids(&e), ["b", "c", "d"]);
+    }
+
+    #[test]
+    fn unir_lid_con_numero_conserva_todo() {
+        let mut e = Estado::nuevo(Datos::default());
+        e.agregar("9@lid", m("a", 1), true);
+        e.agregar(J, m("b", 2), true);
+        e.abierto = Some("9@lid".into());
+        e.registrar_lid("9@lid", J);
+        assert!(!e.datos.chats.contains_key("9@lid"));
+        assert_eq!(ids(&e), ["a", "b"]);
+        assert_eq!((e.datos.chats[J].no_leidos, e.abierto.as_deref()), (2, Some(J)));
+    }
+
+    #[test]
+    fn clave_de_bloqueo() {
+        let c = ClaveApp::nueva("secreto1").unwrap();
+        assert!(c.coincide("secreto1") && !c.coincide("secreto2") && !c.coincide(""));
+        assert!(!serde_json::to_string(&c).unwrap().contains("secreto1"));
+        assert_ne!(c, ClaveApp::nueva("secreto1").unwrap(), "cada una con su sal");
+    }
+
+    #[test]
+    fn datos_viejos_se_leen_y_se_migran() {
+        let json = r#"{"chats":{"1@s.whatsapp.net":{"id":"","nombre":null,"mensajes":[{"id":"a","de_mi":true,"autor":"","texto":"[Foto] hola","ts":1}],"ultimo_ts":1,"no_leidos":0}},"nombres":{},"lid_a_pn":{}}"#;
+        let mut d: Datos = serde_json::from_str(json).unwrap();
+        migrar(&mut d);
+        let c = &d.chats[J];
+        assert_eq!((c.id.as_str(), c.mensajes[0].texto.as_str(), c.mensajes[0].envio), (J, "📷 Foto hola", 1));
+        assert_eq!(d.version, VERSION_DATOS);
+        // Ya migrado: un mensaje en cola (envío 0) se respeta.
+        d.chats.get_mut(J).unwrap().mensajes[0].envio = 0;
+        migrar(&mut d);
+        assert_eq!(d.chats[J].mensajes[0].envio, 0);
+    }
 }

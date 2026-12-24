@@ -91,6 +91,8 @@ pub struct Tema {
     pub ancho_lista: f32,
     /// Modo ambiente (como YouTube): con una imagen de fondo, menús y paneles toman sus colores.
     pub modo_ambiente: bool,
+    /// Pack de emojis (`fuentes::PACKS`): "sistema", "twemoji", "openmoji"…
+    pub pack_emojis: String,
 }
 
 impl Default for Tema {
@@ -135,6 +137,7 @@ impl Tema {
             animaciones: true,
             ancho_lista: 0.0,
             modo_ambiente: true,
+            pack_emojis: "sistema".into(),
         }
     }
 
@@ -416,7 +419,7 @@ pub fn version() -> u64 {
 }
 
 fn ruta() -> PathBuf {
-    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("whatsapp-rust-nativo").join("tema.json")
+    crate::estado::dir_base().join("tema.json")
 }
 
 fn cargar() -> Tema {

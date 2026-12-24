@@ -20,9 +20,10 @@ use egui::{Align2, Color32, CursorIcon, FontId, Id, Key, Painter, Pos2, Rect, Re
 use serde::{Deserialize, Serialize};
 
 use super::{
-    App, AZUL_VISTO, BURBUJA_MIA, BURBUJA_OTRO, CAMPO, CHIP_SEL, CHIP_SEL_TEXTO, DIVISOR, FONDO, FONDO_RIEL, GRIS, GRIS_ICONO, HORA_BURBUJA,
+    App, AZUL_VISTO, BURBUJA_OTRO, CAMPO, CHIP_SEL, CHIP_SEL_TEXTO, DIVISOR, FONDO, FONDO_RIEL, GRIS, GRIS_ICONO, HORA_BURBUJA,
     HOVER, ROJO, Seccion, TEXTO, VERDE, boton_icono, fuente, hora_corta, iconos, negrita, pintar_linea,
 };
+use super::capas;
 use super::tema::{self, FondoChat, Rgba, Tema};
 use crate::conexion::Comando;
 
@@ -37,7 +38,6 @@ const VERDE_CLARO: Color32 = Color32::from_rgb(0xd9, 0xfd, 0xd3);
 const CREMA: Color32 = Color32::from_rgb(0xfc, 0xf5, 0xeb);
 const TRAZO: Color32 = Color32::from_rgb(0x1b, 0x1b, 0x1b);
 const VERDE_OSCURO: Color32 = Color32::from_rgb(0x0a, 0x7a, 0x45);
-const BORDE: Color32 = Color32::from_rgb(0x3b, 0x3d, 0x3d);
 
 // Claves de la memoria de egui.
 const CLAVE_PANTALLA: &str = "aj2_pantalla";
@@ -105,6 +105,12 @@ pub struct AjustesLocales {
     pub proteger_ip: bool,
     pub sin_vistas_previas: bool,
     pub bloqueo_app: bool,
+    /// Sin marcar, la sesión se cierra (y se borran los chats de este equipo) al salir de la app.
+    pub mantener_sesion: bool,
+    /// Al cerrar la ventana, seguir abierto en la bandeja del sistema.
+    pub cerrar_a_bandeja: bool,
+    /// Ya se explicó que la app sigue en la bandeja.
+    pub bandeja_explicada: bool,
 }
 
 impl Default for AjustesLocales {
@@ -143,6 +149,9 @@ impl Default for AjustesLocales {
             proteger_ip: false,
             sin_vistas_previas: false,
             bloqueo_app: false,
+            mantener_sesion: true,
+            cerrar_a_bandeja: true,
+            bandeja_explicada: false,
         }
     }
 }
@@ -160,11 +169,36 @@ pub fn ajustes_locales(ctx: &egui::Context) -> AjustesLocales {
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
+    crate::media::SUBIDA_HD.store(a.subida_hd, std::sync::atomic::Ordering::Relaxed);
     guardar(ctx, CLAVE_LOCALES, a.clone());
     a
 }
 
-fn guardar_locales(ctx: &egui::Context, a: &AjustesLocales) {
+/// ¿Se muestran las notificaciones de mensajes y llamadas?
+pub fn notificaciones_activas(ctx: &egui::Context) -> bool {
+    let l = ajustes_locales(ctx);
+    l.notif_mostrar[0] && crate::notificaciones::llamadas_activadas(l.llamadas_silencio_hasta)
+}
+
+pub fn activar_notificaciones(ctx: &egui::Context) {
+    let mut l = ajustes_locales(ctx);
+    l.notif_mostrar = [true; 3];
+    l.llamadas_silencio_hasta = 0;
+    guardar_locales(ctx, &l);
+}
+
+/// La primera vez que la ventana se esconde en la bandeja, se avisa de que la app sigue abierta.
+pub fn avisar_bandeja(ctx: &egui::Context) {
+    let mut l = ajustes_locales(ctx);
+    if !l.bandeja_explicada {
+        l.bandeja_explicada = true;
+        guardar_locales(ctx, &l);
+        crate::notificaciones::simple("WhatsApp sigue abierto", "Lo encuentras en la bandeja del sistema. Para cerrarlo del todo, clic derecho en su ícono > Salir.");
+    }
+}
+
+pub(super) fn guardar_locales(ctx: &egui::Context, a: &AjustesLocales) {
+    crate::media::SUBIDA_HD.store(a.subida_hd, std::sync::atomic::Ordering::Relaxed);
     guardar(ctx, CLAVE_LOCALES, a.clone());
     if let Ok(b) = serde_json::to_vec_pretty(a) {
         let tmp = ruta_locales().with_extension("json.tmp");
@@ -172,12 +206,6 @@ fn guardar_locales(ctx: &egui::Context, a: &AjustesLocales) {
             let _ = std::fs::rename(tmp, ruta_locales());
         }
     }
-}
-
-/// (fondo del chat, burbuja propia, dibujos) según el estilo elegido. Para `conversacion.rs`.
-pub fn colores_chat(ctx: &egui::Context) -> (Color32, Color32, bool) {
-    let l = ajustes_locales(ctx);
-    colores_de(&l)
 }
 
 fn colores_de(l: &AjustesLocales) -> (Color32, Color32, bool) {
@@ -234,6 +262,7 @@ const TONOS: &[&str] = &[
 enum Pantalla {
     Principal,
     Perfil,
+    General,
     NombreUsuario,
     Cuenta,
     Seguridad,
@@ -272,7 +301,7 @@ impl Pantalla {
     fn padre(self) -> Pantalla {
         use Pantalla::*;
         match self {
-            Principal | Perfil | Cuenta | Privacidad | Chats | Personalizacion | Notificaciones | Ayuda => Principal,
+            Principal | Perfil | General | Cuenta | Privacidad | Chats | Personalizacion | Notificaciones | Ayuda => Principal,
             NombreUsuario => Perfil,
             Seguridad | InformeCuenta => Cuenta,
             PrivBloquearNuevo => PrivBloqueados,
@@ -298,6 +327,7 @@ impl Pantalla {
         match self {
             Principal => "Ajustes",
             Perfil => "Perfil",
+            General => "General",
             NombreUsuario => "Nombre de usuario",
             Cuenta => "Cuenta",
             Seguridad => "Seguridad",
@@ -757,7 +787,7 @@ fn campo_texto(ui: &mut Ui, id: &str, buf: &mut String, hint: &str, clave: bool)
             .password(clave)
             .desired_width(r.width()),
     );
-    let (grosor, color) = if resp.has_focus() { (2.0, VERDE()) } else { (1.0, BORDE) };
+    let (grosor, color) = if resp.has_focus() { (2.0, VERDE()) } else { (1.0, super::BORDE()) };
     ui.painter().hline(r.x_range(), r.bottom() + 3.0, Stroke::new(grosor, color));
     resp
 }
@@ -849,7 +879,7 @@ pub fn ajustes_lista(app: &mut App, ui: &mut Ui) {
     // Escape vuelve atrás (si no hay diálogo ni campo de texto con foco).
     let hay_modal = modal_actual(&ctx).is_some();
     let foco = ctx.memory(|m| m.focused().is_some());
-    if actual != Pantalla::Principal && !hay_modal && !foco && ctx.input(|i| i.key_pressed(Key::Escape)) {
+    if actual != Pantalla::Principal && capas::esc(&ctx, capas::PANEL) && !hay_modal && !foco {
         ir(app, &ctx, actual.padre());
     }
 
@@ -857,6 +887,7 @@ pub fn ajustes_lista(app: &mut App, ui: &mut Ui) {
     match actual {
         Principal => pant_principal(app, ui, &ctx, &mut l),
         Perfil => pant_perfil(app, ui, &ctx),
+        General => pant_general(app, ui, &ctx, &mut l),
         NombreUsuario => pant_nombre_usuario(app, ui, &ctx),
         Cuenta => pant_cuenta(app, ui, &ctx),
         Seguridad => pant_seguridad(app, ui, &ctx, &mut l),
@@ -898,9 +929,10 @@ pub fn ajustes_lista(app: &mut App, ui: &mut Ui) {
 // ---- 10.0 Pantalla principal y 10.9 buscador --------------------------------
 
 /// (título, subtítulo, icono, destino) de las secciones principales.
-fn secciones_principales() -> [(&'static str, &'static str, Icono, Destino); 8] {
+fn secciones_principales() -> [(&'static str, &'static str, Icono, Destino); 9] {
     [
         ("Perfil", "Nombre, foto del perfil, nombre de usuario", iconos::persona as Icono, Destino::Ir(Pantalla::Perfil)),
+        ("General", "Inicio, bandeja del sistema y cierre", ic_engranaje, Destino::Ir(Pantalla::General)),
         ("Cuenta", "Notificaciones de seguridad, información de la cuenta", iconos::llave, Destino::Ir(Pantalla::Cuenta)),
         ("Privacidad", "Contactos bloqueados, mensajes temporales", iconos::candado, Destino::Ir(Pantalla::Privacidad)),
         ("Chats", "Estilo, fondo, ajustes del chat", iconos::chats, Destino::Ir(Pantalla::Chats)),
@@ -922,6 +954,10 @@ fn indice_busqueda() -> Vec<(&'static str, &'static str, Icono, Destino)> {
         ("Foto del perfil", "Perfil", iconos::foto, ir(Perfil)),
         ("Nombre de usuario", "Perfil", iconos::persona, ir(NombreUsuario)),
         ("Teléfono", "Perfil", iconos::llamada, ir(Perfil)),
+        ("General", "Ajustes", ic_engranaje, ir(General)),
+        ("Seguir en la bandeja del sistema al cerrar", "General", ic_engranaje, ir(General)),
+        ("Iniciar WhatsApp al encender el equipo", "General", ic_engranaje, ir(General)),
+        ("Packs de emojis", "Personalización", iconos::emoji, ir(Personalizacion)),
         ("Cuenta", "Ajustes", iconos::llave, ir(Cuenta)),
         ("Notificaciones de seguridad", "Cuenta", ic_escudo, ir(Seguridad)),
         ("Solicitar info. de mi cuenta", "Cuenta", iconos::documento, ir(InformeCuenta)),
@@ -1020,7 +1056,7 @@ fn pant_principal(app: &mut App, ui: &mut Ui, ctx: &egui::Context, l: &mut Ajust
             let (f, _) = ui.allocate_exact_size(vec2(ui.available_width(), 104.0), Sense::hover());
             let r = Rect::from_min_max(pos2(f.left() + 20.0, f.top() + 4.0), pos2(f.right() - 20.0, f.bottom() - 6.0));
             let p = ui.painter().clone();
-            p.rect_stroke(r, 12.0, Stroke::new(1.0, BORDE), egui::StrokeKind::Inside);
+            p.rect_stroke(r, 12.0, Stroke::new(1.0, super::BORDE()), egui::StrokeKind::Inside);
             iconos::bombilla(&p, pos2(r.left() + 34.0, r.center().y), 26.0, GRIS_ICONO());
             p.text(pos2(r.left() + 68.0, r.top() + 22.0), Align2::LEFT_CENTER, "Elige las notificaciones", negrita(15.5), TEXTO());
             let mut job = LayoutJob::default();
@@ -1064,7 +1100,7 @@ fn pant_principal(app: &mut App, ui: &mut Ui, ctx: &egui::Context, l: &mut Ajust
             Stroke::NONE,
         ));
         p.rect_filled(globo, 20.0, FONDO_RIEL());
-        p.rect_stroke(globo, 20.0, Stroke::new(1.0, BORDE), egui::StrokeKind::Inside);
+        p.rect_stroke(globo, 20.0, Stroke::new(1.0, super::BORDE()), egui::StrokeKind::Inside);
         let gs = g.size();
         p.galley(globo.center() - gs / 2.0, g, TEXTO());
         if ui
@@ -1145,7 +1181,8 @@ fn campo_perfil(ui: &mut Ui, ctx: &egui::Context, cual: u8, valor: &str, prefijo
             .on_hover_text("Guardar")
             .clicked();
         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        let escape = ui.input(|i| i.key_pressed(Key::Escape));
+        // Un nivel más que el panel: Esc deja de editar, pero no sale de la pantalla.
+        let escape = capas::esc(ctx, capas::PANEL + 1);
         if ok || enter {
             let t = buf.trim().to_string();
             if !t.is_empty() || cual == 1 {
@@ -1237,7 +1274,7 @@ fn pant_perfil(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
             let (fb, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
             let b_subir = Rect::from_min_size(pos2(fb.right() - 30.0 - 96.0, fb.top() + 8.0), vec2(96.0, 36.0));
             let b_cancelar = Rect::from_min_size(pos2(b_subir.left() - 10.0 - 104.0, fb.top() + 8.0), vec2(104.0, 36.0));
-            let cancelar = pildora(ui, b_cancelar, "aj2-foto-cancelar", FONDO(), "Cancelar", negrita(14.0), VERDE(), Some(BORDE)).clicked();
+            let cancelar = pildora(ui, b_cancelar, "aj2-foto-cancelar", FONDO(), "Cancelar", negrita(14.0), VERDE(), Some(super::BORDE())).clicked();
             let subir = pildora(ui, b_subir, "aj2-foto-subir", VERDE(), "Subir", negrita(14.0), FONDO(), None).clicked() || enter;
             if subir {
                 let p = expandir_ruta(&ruta);
@@ -1745,13 +1782,12 @@ fn pant_bloqueo_app(app: &mut App, ui: &mut Ui, ctx: &egui::Context, l: &mut Aju
             Some(MAS_INFO_URL),
         );
         separador(ui);
-        let mut on = l.bloqueo_app;
+        let _ = &l;
+        let mut on = app.estado.lock().unwrap().datos.bloqueo_app.is_some();
         if fila_interruptor(ui, "Activar bloqueo de aplicación", None, &mut on, true) {
-            if on {
-                aviso(app, "El bloqueo con contraseña aún no está disponible en este cliente");
-            } else {
-                l.bloqueo_app = false;
-            }
+            // Crear o quitar la contraseña se hace en la pantalla de la sección Chats.
+            app.seccion = super::Seccion::Chats;
+            super::chats::abrir_vista(ctx, super::chats::Vista::BloqueoApp);
         }
         nota(app, ui, "Cuando el bloqueo de la aplicación está activado, puedes bloquear WhatsApp Web desde el menú Chats.", None);
         nota(
@@ -1837,6 +1873,40 @@ fn pant_restringidos(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
 }
 
 // ---- 10.4 Chats -------------------------------------------------------------
+
+fn ic_engranaje(p: &Painter, c: Pos2, tam: f32, color: Color32) {
+    super::info_chat::ico_engranaje(p, c, tam, color);
+}
+
+/// Cómo se comporta la app en este equipo: bandeja, inicio y cierre.
+fn pant_general(app: &mut App, ui: &mut Ui, ctx: &egui::Context, l: &mut AjustesLocales) {
+    cabecera_atras(app, ui, ctx, Pantalla::General);
+    desplazable(ui, Pantalla::General, |ui| {
+        grupo(ui, "Ventana", GRIS());
+        let bandeja = crate::escritorio::bandeja_activa();
+        let sub = if bandeja {
+            "Sigues recibiendo mensajes y notificaciones. Para salir del todo, clic derecho en el ícono de la bandeja > Salir."
+        } else {
+            "Tu escritorio no tiene bandeja del sistema: al cerrar la ventana se cierra WhatsApp."
+        };
+        fila_interruptor(ui, "Seguir en la bandeja del sistema al cerrar", Some(sub), &mut l.cerrar_a_bandeja, bandeja);
+        grupo(ui, "Inicio", GRIS());
+        let mut al_inicio = crate::sistema::inicia_con_el_equipo();
+        if fila_interruptor(ui, "Iniciar WhatsApp al encender el equipo", Some("Arranca oculto en la bandeja, listo para avisarte."), &mut al_inicio, cfg!(target_os = "linux")) {
+            if let Err(e) = crate::sistema::iniciar_con_el_equipo(al_inicio) {
+                aviso(app, &format!("No se pudo cambiar: {e}"));
+            }
+        }
+        grupo(ui, "Sesión", GRIS());
+        fila_interruptor(
+            ui,
+            "Mantener la sesión iniciada",
+            Some("Si lo desactivas, al salir de WhatsApp se cierra la sesión y se borran los chats de este equipo. Útil en un computador compartido."),
+            &mut l.mantener_sesion,
+            true,
+        );
+    });
+}
 
 fn pant_chats(app: &mut App, ui: &mut Ui, ctx: &egui::Context, l: &mut AjustesLocales) {
     cabecera_atras(app, ui, ctx, Pantalla::Chats);
@@ -2148,7 +2218,7 @@ fn boton_fila(ui: &mut Ui, id: &str, texto: &str, color: Color32) -> bool {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
     let w = ancho_texto(ui.painter(), texto, negrita(14.0)) + 36.0;
     let b = Rect::from_min_size(pos2(r.left() + 30.0, r.top() + 5.0), vec2(w, 36.0));
-    pildora(ui, b, ("aj2-boton", id), FONDO_RIEL(), texto, negrita(14.0), color, Some(BORDE)).clicked()
+    pildora(ui, b, ("aj2-boton", id), FONDO_RIEL(), texto, negrita(14.0), color, Some(super::BORDE())).clicked()
 }
 
 /// Imágenes y carpetas de `dir` (carpetas primero, sin ocultos).
@@ -2236,6 +2306,69 @@ fn explorador_imagenes(ui: &mut Ui, ctx: &egui::Context) -> Option<PathBuf> {
 }
 
 /// Panel izquierdo de Ajustes → Personalización.
+/// Packs de emojis: el del sistema y los libres que se descargan al elegirlos.
+fn seccion_emojis(app: &App, ui: &mut Ui, ctx: &egui::Context, t: &Tema) {
+    use super::fuentes;
+    grupo(ui, "Emojis", GRIS());
+    let ancho = ui.available_width();
+    for p in fuentes::PACKS {
+        let (rect, resp) = ui.allocate_exact_size(vec2(ancho, 66.0), Sense::click());
+        let listo = fuentes::disponible(p.id);
+        let bajando = fuentes::progreso(p.id);
+        let sel = t.pack_emojis == p.id && listo;
+        if resp.hovered() {
+            ui.painter().rect_filled(rect.shrink2(vec2(10.0, 2.0)), 10.0, HOVER());
+        }
+        dibujar_radio(ui.painter(), pos2(rect.left() + 40.0, rect.center().y), sel);
+        let x = rect.left() + 66.0;
+        // Con el pack ya puesto hay una muestra a la derecha; si no, solo el botón de descarga.
+        let familia = fuentes::familia(p.id);
+        let derecha = rect.right() - if familia.is_some() { 150.0 } else { 62.0 };
+        pintar_linea(ui, pos2(x, rect.top() + 12.0), p.nombre, fuente(15.5), TEXTO(), derecha - x);
+        let sub = match bajando {
+            Some(v) if v >= 0.0 => format!("Descargando… {:.0} %", v * 100.0),
+            Some(_) => "No se pudo descargar. Pulsa para reintentar.".to_string(),
+            None if !listo => format!("{} · {:.0} MB", p.detalle, p.megas.max(1.0)),
+            None => p.detalle.to_string(),
+        };
+        let r_sub = Rect::from_min_size(pos2(x, rect.top() + 34.0), vec2(derecha - x, 18.0));
+        pintar_linea(ui, r_sub.min, &sub, fuente(12.5), if bajando.is_some_and(|v| v < 0.0) { ROJO() } else { GRIS() }, r_sub.width());
+        if let Some(v) = bajando.filter(|v| *v >= 0.0) {
+            let b = Rect::from_min_size(pos2(x, rect.bottom() - 8.0), vec2(derecha - x, 3.0));
+            ui.painter().rect_filled(b, 1.5, CAMPO());
+            ui.painter().rect_filled(Rect::from_min_size(b.min, vec2(b.width() * v, 3.0)), 1.5, VERDE());
+        }
+        // Muestra con el propio pack, o el botón de descarga.
+        let c = pos2(rect.right() - 86.0, rect.center().y);
+        let mut borrar = false;
+        match familia {
+            Some(f) => {
+                ui.painter().text(c, Align2::CENTER_CENTER, "😀❤👍🎉", FontId::new(21.0, f), Color32::WHITE);
+                if p.url.is_some() && !sel {
+                    let cb = pos2(rect.right() - 24.0, rect.center().y);
+                    let rb = ui.interact(Rect::from_center_size(cb, Vec2::splat(28.0)), ui.id().with(("aj2-pack-borrar", p.id)), Sense::click());
+                    iconos::papelera(ui.painter(), cb, 17.0, if rb.hovered() { ROJO() } else { GRIS_ICONO() });
+                    borrar = rb.on_hover_text("Borrar este pack del equipo").clicked();
+                }
+            }
+            None if bajando.is_none_or(|v| v < 0.0) => iconos::descarga(ui.painter(), pos2(rect.right() - 40.0, rect.center().y), 22.0, GRIS_ICONO()),
+            None => {}
+        }
+        let resp = if p.licencia.is_empty() { resp } else { resp.on_hover_text(format!("Licencia: {}", p.licencia)) };
+        if borrar {
+            fuentes::borrar(p.id);
+        } else if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && bajando.is_none_or(|v| v < 0.0) {
+            if !listo {
+                fuentes::descargar(p.id);
+            }
+            // Se elige ya; mientras baja se ven los del sistema y cambia solo al terminar.
+            cambiar_tema(ctx, |t| t.pack_emojis = p.id.to_string());
+            tema::guardar();
+        }
+    }
+    nota(app, ui, "Los emojis de WhatsApp y de Apple tienen derechos de autor y no se pueden incluir. Estos packs son libres.", None);
+}
+
 fn pant_personalizacion(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
     cabecera_atras(app, ui, ctx, Pantalla::Personalizacion);
     let t = tema::actual();
@@ -2261,7 +2394,7 @@ fn pant_personalizacion(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
         let (fila, _) = ui.allocate_exact_size(vec2(ancho, 48.0), Sense::hover());
         let w1 = ancho_texto(ui.painter(), "Tema aleatorio", negrita(14.0)) + 36.0;
         let b1 = Rect::from_min_size(pos2(fila.left() + 30.0, fila.top() + 6.0), vec2(w1, 36.0));
-        if pildora(ui, b1, "aj2-tema-azar", FONDO_RIEL(), "Tema aleatorio", negrita(14.0), VERDE(), Some(BORDE)).on_hover_text("Elige un tema y un acento al azar").clicked() {
+        if pildora(ui, b1, "aj2-tema-azar", FONDO_RIEL(), "Tema aleatorio", negrita(14.0), VERDE(), Some(super::BORDE())).on_hover_text("Elige un tema y un acento al azar").clicked() {
             let n = azar();
             let mut nuevo = (tema::PRESETS[(n % tema::PRESETS.len() as u64) as usize].1)();
             if (n >> 8) % 2 == 0 {
@@ -2273,7 +2406,7 @@ fn pant_personalizacion(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
         if !historial.is_empty() {
             let w2 = ancho_texto(ui.painter(), "Deshacer", negrita(14.0)) + 36.0;
             let b2 = Rect::from_min_size(pos2(b1.right() + 10.0, b1.top()), vec2(w2, 36.0));
-            if pildora(ui, b2, "aj2-tema-deshacer", FONDO_RIEL(), "Deshacer", negrita(14.0), VERDE(), Some(BORDE)).on_hover_text("Volver al tema anterior").clicked() {
+            if pildora(ui, b2, "aj2-tema-deshacer", FONDO_RIEL(), "Deshacer", negrita(14.0), VERDE(), Some(super::BORDE())).on_hover_text("Volver al tema anterior").clicked() {
                 let mut h = historial.clone();
                 if let Some(previo) = h.pop() {
                     tema::aplicar(previo);
@@ -2359,6 +2492,9 @@ fn pant_personalizacion(app: &mut App, ui: &mut Ui, ctx: &egui::Context) {
                 }
             }
         }
+        separador(ui);
+
+        seccion_emojis(app, ui, ctx, &t);
         separador(ui);
 
         // --- Fondo del chat --------------------------------------------------------------
@@ -2713,7 +2849,7 @@ fn pant_estilo_chat(app: &mut App, ui: &mut Ui, ctx: &egui::Context, l: &mut Aju
         ui.painter().text(pos2(f.left() + 30.0, f.top() + 18.0), Align2::LEFT_CENTER, "Estilos", fuente(16.0), TEXTO());
         pintar_linea(ui, pos2(f.left() + 30.0, f.top() + 32.0), "El color del chat y el fondo cambiarán.", fuente(13.5), GRIS(), f.width() - 30.0 - 132.0);
         let b = Rect::from_min_size(pos2(f.right() - 30.0 - 92.0, f.top() + 12.0), vec2(92.0, 32.0));
-        if pildora(ui, b, "aj2-ver-todos", FONDO(), "Ver todos", negrita(13.5), VERDE(), Some(BORDE)).clicked() {
+        if pildora(ui, b, "aj2-ver-todos", FONDO(), "Ver todos", negrita(13.5), VERDE(), Some(super::BORDE())).clicked() {
             ir(app, ctx, Pantalla::ChatsEstilos);
         }
         if let Some(i) = rejilla_estilos(ui, l, 4, 8) {
@@ -2731,7 +2867,7 @@ fn pant_estilo_chat(app: &mut App, ui: &mut Ui, ctx: &egui::Context, l: &mut Aju
         let r = fila_ajuste(ui, Izq::Nada, "Fondo", None, Derecha::Chevron, TEXTO());
         let mini = Rect::from_center_size(pos2(r.rect.right() - 66.0, r.rect.center().y), vec2(30.0, 30.0));
         ui.painter().rect_filled(mini, 6.0, fondo);
-        ui.painter().rect_stroke(mini, 6.0, Stroke::new(1.0, BORDE), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(mini, 6.0, Stroke::new(1.0, super::BORDE()), egui::StrokeKind::Inside);
         if r.clicked() {
             ir(app, ctx, Pantalla::ChatsFondo);
         }
@@ -2815,7 +2951,7 @@ fn pant_fondo(app: &mut App, ui: &mut Ui, ctx: &egui::Context, l: &mut AjustesLo
                     .on_hover_text(*nombre);
                 let p = ui.painter();
                 p.rect_filled(rect, 10.0, *color);
-                p.rect_stroke(rect, 10.0, Stroke::new(1.0, BORDE), egui::StrokeKind::Inside);
+                p.rect_stroke(rect, 10.0, Stroke::new(1.0, super::BORDE()), egui::StrokeKind::Inside);
                 if *color == actual {
                     p.rect_stroke(rect, 10.0, Stroke::new(2.0, VERDE()), egui::StrokeKind::Inside);
                     let c = pos2(rect.right() - 14.0, rect.top() + 14.0);
@@ -2917,7 +3053,7 @@ fn pant_notificaciones(app: &mut App, ui: &mut Ui, ctx: &egui::Context, l: &mut 
         let (ext, _) = ui.allocate_exact_size(vec2(ui.available_width(), 60.0), Sense::hover());
         ui.painter().text(pos2(ext.left() + 30.0, ext.center().y), Align2::LEFT_CENTER, "Enviar notificación de prueba", fuente(16.0), TEXTO());
         let b = Rect::from_min_size(pos2(ext.right() - 30.0 - 84.0, ext.center().y - 18.0), vec2(84.0, 36.0));
-        if pildora(ui, b, "aj2-notif-prueba", FONDO(), "Enviar", negrita(14.0), VERDE(), Some(BORDE)).clicked() {
+        if pildora(ui, b, "aj2-notif-prueba", FONDO(), "Enviar", negrita(14.0), VERDE(), Some(super::BORDE())).clicked() {
             crate::notificaciones::prueba();
         }
         nota(
@@ -3060,7 +3196,7 @@ fn pant_ayuda(app: &mut App, ui: &mut Ui, ctx: &egui::Context, l: &mut AjustesLo
 /// Velo oscuro + caja centrada. Devuelve (resultado del contenido, clic fuera o Escape).
 fn caja_modal<R>(ctx: &egui::Context, id: &str, ancho: f32, contenido: impl FnOnce(&mut Ui) -> R) -> (R, bool) {
     let pantalla = ctx.content_rect();
-    let mut fuera = ctx.input(|i| i.key_pressed(Key::Escape));
+    let mut fuera = capas::esc(ctx, capas::DIALOGO);
     egui::Area::new(Id::new((id, "velo"))).order(egui::Order::Foreground).fixed_pos(pantalla.min).show(ctx, |ui| {
         let (rect, resp) = ui.allocate_exact_size(pantalla.size(), Sense::click());
         ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(150));
@@ -3094,7 +3230,7 @@ fn botones_modal(ui: &mut Ui, id: &str, secundario: &str, principal: &str, color
     let ws = ancho_texto(ui.painter(), secundario, negrita(14.5)) + 36.0;
     let b_p = Rect::from_min_size(pos2(r.right() - wp, r.top()), vec2(wp, 40.0));
     let b_s = Rect::from_min_size(pos2(b_p.left() - 12.0 - ws, r.top()), vec2(ws, 40.0));
-    let s = pildora(ui, b_s, (id, "sec"), FONDO_RIEL(), secundario, negrita(14.5), VERDE(), Some(BORDE)).clicked();
+    let s = pildora(ui, b_s, (id, "sec"), FONDO_RIEL(), secundario, negrita(14.5), VERDE(), Some(super::BORDE())).clicked();
     let p = pildora(ui, b_p, (id, "pri"), color_principal, principal, negrita(14.5), FONDO(), None).clicked();
     (s, p)
 }
@@ -3155,60 +3291,15 @@ fn modal_tema(_app: &App, ctx: &egui::Context, l: &mut AjustesLocales, sel: u8) 
     }
 }
 
-/// Atajos del teclado (38): (acción, teclas).
-const ATAJOS: &[(&str, &[&str])] = &[
-    ("Marcar como no leído", &["Ctrl", "Alt", "Shift", "U"]),
-    ("Silenciar", &["Ctrl", "Alt", "Shift", "M"]),
-    ("Archivar chat", &["Ctrl", "Alt", "Shift", "E"]),
-    ("Fijar chat", &["Ctrl", "Alt", "Shift", "P"]),
-    ("Buscar", &["Ctrl", "Alt", "/"]),
-    ("Buscar en el chat", &["Ctrl", "Shift", "F"]),
-    ("Nuevo chat", &["Ctrl", "Alt", "N"]),
-    ("Chat siguiente", &["Ctrl", "Alt", "Shift", "]"]),
-    ("Chat anterior", &["Ctrl", "Alt", "Shift", "["]),
-    ("Añade el chat a la lista", &["Ctrl", "Alt", "Shift", "L"]),
-    ("Cerrar chat", &["Escape"]),
-    ("Nuevo grupo", &["Ctrl", "Alt", "Shift", "N"]),
-    ("Perfil e Info.", &["Ctrl", "Alt", "P"]),
-    ("Aumentar la velocidad del mensaje de voz seleccionado", &["Shift", "."]),
-    ("Reducir la velocidad del mensaje de voz seleccionado", &["Shift", ","]),
-    ("Ajustes", &["Ctrl", "Alt", ","]),
-    ("Panel de emojis", &["Ctrl", "Alt", "E"]),
-    ("Panel de GIF", &["Ctrl", "Alt", "G"]),
-    ("Panel de stickers", &["Ctrl", "Alt", "S"]),
-    ("Ampliar búsqueda", &["Alt", "K"]),
-    ("Bloquear aplicación", &["Ctrl", "Alt", "L"]),
-    ("Abrir información del chat", &["Alt", "I"]),
-    ("Bloquear chat", &["Ctrl", "Shift", "B"]),
-    ("Responder", &["Alt", "R"]),
-    ("Responder en privado", &["Ctrl", "Alt", "R"]),
-    ("Reenviar", &["Ctrl", "Alt", "D"]),
-    ("Destacar mensaje", &["Alt", "8"]),
-    ("Abrir menú desplegable de archivos adjuntos", &["Alt", "A"]),
-    ("Iniciar grabación PTT", &["Ctrl", "Alt", "Shift", "R"]),
-    ("Pausar grabación de audio", &["Alt", "P"]),
-    ("Enviar PTT", &["Ctrl", "Enter"]),
-    ("Editar el último mensaje", &["Ctrl", "ArrowUp"]),
-];
-
-const ATAJOS_LLAMADAS: &[(&str, &[&str])] = &[
-    ("Activar o desactivar cámara", &["Ctrl", "Alt", "V"]),
-    ("Activar o desactivar silencio", &["Ctrl", "Alt", "M"]),
-    ("Reacciones", &["Ctrl", "Alt", "R"]),
-    ("Levantar la mano", &["Ctrl", "Alt", "H"]),
-    ("Pantalla compartida", &["Ctrl", "Alt", "S"]),
-    ("Finalizar llamada", &["Ctrl", "Alt", "W"]),
-];
-
-/// Una celda de atajo: acción a la izquierda y teclas en chips grises a la derecha.
-fn celda_atajo(p: &Painter, rect: Rect, accion: &str, teclas: &[&str]) {
+/// Un atajo: qué hace y sus teclas a la derecha.
+fn celda_atajo(p: &Painter, rect: Rect, accion: &str, teclas: &[String]) {
     let f = fuente(13.0);
     let mut x = rect.right();
     for t in teclas.iter().rev() {
         let w = ancho_texto(p, t, f.clone()) + 16.0;
         let chip = Rect::from_min_size(pos2(x - w, rect.center().y - 13.0), vec2(w, 26.0));
         p.rect_filled(chip, 6.0, CAMPO());
-        p.text(chip.center(), Align2::CENTER_CENTER, *t, f.clone(), TEXTO());
+        p.text(chip.center(), Align2::CENTER_CENTER, t, f.clone(), TEXTO());
         x -= w + 6.0;
     }
     let ancho_txt = (x - rect.left() - 10.0).max(40.0);
@@ -3217,7 +3308,7 @@ fn celda_atajo(p: &Painter, rect: Rect, accion: &str, teclas: &[&str]) {
     p.galley(pos2(rect.left(), rect.center().y - h / 2.0), g, TEXTO());
 }
 
-fn rejilla_atajos(ui: &mut Ui, lista: &[(&str, &[&str])]) {
+fn rejilla_atajos(ui: &mut Ui, lista: &[(&str, Vec<String>)]) {
     let ancho = ui.available_width();
     let hueco = 32.0;
     let col_w = (ancho - hueco) / 2.0;
@@ -3240,10 +3331,12 @@ fn modal_atajos(ctx: &egui::Context) {
         ui.add_space(8.0);
         egui::ScrollArea::vertical().id_salt("aj2-atajos-scroll").max_height(alto).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
-            rejilla_atajos(ui, ATAJOS);
+            // Sitio para la barra de desplazamiento (si no, tapa las teclas de la derecha).
+            ui.set_max_width(ui.available_width() - 14.0);
+            rejilla_atajos(ui, &super::atajos::lista(false));
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
             ui.painter().text(pos2(r.left(), r.bottom() - 12.0), Align2::LEFT_BOTTOM, "Llamadas", negrita(15.5), TEXTO());
-            rejilla_atajos(ui, ATAJOS_LLAMADAS);
+            rejilla_atajos(ui, &super::atajos::lista(true));
         });
         ui.add_space(18.0);
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
@@ -3258,7 +3351,7 @@ fn modal_atajos(ctx: &egui::Context) {
 fn modal_salir(app: &mut App, ctx: &egui::Context) {
     let ((cancelar, salir), fuera) = caja_modal(ctx, "aj2-salir", 420.0, |ui| {
         titulo_modal(ui, "¿Cerrar sesión?");
-        texto_modal(ui, "Tendrás que volver a escanear el código QR para usar WhatsApp en este equipo. Los chats guardados se conservarán.");
+        texto_modal(ui, "Tendrás que volver a escanear el código QR para usar WhatsApp en este equipo. Los chats se borrarán de este equipo; en tu teléfono siguen igual.");
         botones_modal(ui, "aj2-salir-botones", "Cancelar", "Cerrar sesión", ROJO())
     });
     if salir {

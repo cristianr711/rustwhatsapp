@@ -11,6 +11,7 @@ use std::process::Command;
 
 /// Carpetas extra donde buscar programas, además del PATH.
 fn carpetas_extra() -> Vec<PathBuf> {
+    #[allow(unused_mut)]
     let mut v: Vec<PathBuf> = Vec::new();
     #[cfg(target_os = "windows")]
     {
@@ -133,4 +134,41 @@ pub fn pausar_proceso(pid: u32, pausar: bool) -> bool {
         let _ = (pid, pausar);
         false
     }
+}
+
+/// Archivo de inicio automático del escritorio (freedesktop).
+fn ruta_inicio() -> Option<PathBuf> {
+    Some(dirs::config_dir()?.join("autostart").join("whatsapp-rust.desktop"))
+}
+
+/// ¿Está puesta para arrancar al iniciar sesión en el equipo?
+pub fn inicia_con_el_equipo() -> bool {
+    cfg!(target_os = "linux") && ruta_inicio().is_some_and(|r| r.is_file())
+}
+
+/// Pone o quita el arranque automático (la app arranca oculta en la bandeja).
+pub fn iniciar_con_el_equipo(si: bool) -> Result<(), String> {
+    let ruta = ruta_inicio().ok_or("no se encontró la carpeta de configuración")?;
+    if !si {
+        return match std::fs::remove_file(&ruta) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        };
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // En `Exec=` las comillas, la barra invertida, `$` y el acento grave van escapados; `%` se duplica.
+    let mut exec = String::new();
+    for c in exe.to_string_lossy().chars() {
+        match c {
+            '"' | '$' | '`' => exec.extend(['\\', '\\', c]),
+            '\\' => exec.push_str("\\\\\\\\"),
+            '%' => exec.push_str("%%"),
+            c => exec.push(c),
+        }
+    }
+    if let Some(d) = ruta.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    let t = format!("[Desktop Entry]\nType=Application\nName=WhatsApp\nExec=\"{exec}\" --oculto\nIcon=whatsapp-rust\nTerminal=false\nX-GNOME-Autostart-enabled=true\n");
+    std::fs::write(&ruta, t).map_err(|e| e.to_string())
 }

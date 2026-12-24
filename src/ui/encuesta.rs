@@ -75,11 +75,6 @@ pub fn medir(ui: &Ui, enc: &Encuesta, ancho: f32) -> (f32, f32) {
     (d.alto, d.y_hora)
 }
 
-/// Alto del bloque (atajo de `medir`).
-pub fn alto(ui: &Ui, enc: &Encuesta, ancho: f32) -> f32 {
-    medir(ui, enc, ancho).0
-}
-
 /// Pinta la encuesta en `rect` (el bloque dentro de la burbuja). `chat` = id del chat,
 /// `yo` = mi jid (para mi avatar), `fondo` = color de la burbuja (borde de los avatares).
 #[allow(clippy::too_many_arguments)]
@@ -231,7 +226,7 @@ pub fn ventana_votos(app: &mut App, ctx: &egui::Context) {
         return;
     };
 
-    let mut cerrar = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let mut cerrar = super::capas::esc(ctx, super::capas::DIALOGO);
     let pantalla = ctx.content_rect();
     // Fondo oscuro: clic fuera cierra.
     egui::Area::new(Id::new("encuesta-votos-fondo")).order(egui::Order::Foreground).fixed_pos(pantalla.min).show(ctx, |ui| {

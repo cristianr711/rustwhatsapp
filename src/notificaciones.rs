@@ -6,8 +6,8 @@
 //!   o restringidos y los viejos (los que llegan al reconectar), y lo demás va a la cola `PENDIENTES`.
 //! - La interfaz llama a `atender(app, ctx)` en cada cuadro: con el foco de la ventana, el chat abierto
 //!   y los ajustes locales (Ajustes > Notificaciones) decide si se muestra, y la lanza en un hilo.
-//! - Linux: `notify-send` (libnotify). Varias del mismo chat se reemplazan ("3 mensajes nuevos") y el
-//!   clic vuelve por la cola `CLICS`: `atender` trae la ventana al frente y abre ese chat.
+//! - Linux: por D-Bus (`escritorio.rs`): una notificación por chat, que se retira al abrirlo; el clic
+//!   abre ese chat y hay un botón "Marcar como leído". Si no hay D-Bus, `notify-send` a secas.
 //! - Windows/macOS: crate `notify-rust`. Solo se muestran (sin reemplazo ni clic: notify-rust no da
 //!   un callback de clic sencillo en esos sistemas).
 
@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use crate::escritorio::{self, Notificacion, Peticion};
 use crate::estado::{self, Estado, Mensaje, TipoMedia};
 use crate::ui::{App, Seccion};
 
@@ -41,14 +42,8 @@ pub struct Aviso {
 
 /// Cola que llena la red y vacía la interfaz.
 static PENDIENTES: Mutex<Vec<Aviso>> = Mutex::new(Vec::new());
-/// Chats cuyas notificaciones se pulsaron (las llena el hilo de `notify-send`).
-static CLICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Mensajes seguidos sin leer por chat, para agrupar ("3 mensajes nuevos").
 static CONTEO: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None);
-/// Linux: id de la última notificación de cada chat (para reemplazarla con `-r`).
-#[cfg(target_os = "linux")]
-static IDS: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None);
-
 /// Deja un aviso en la cola y pide un redibujo para que la interfaz lo atienda.
 pub fn encolar(aviso: Aviso) {
     if let Ok(mut p) = PENDIENTES.lock() {
@@ -78,7 +73,8 @@ pub fn mensaje_entrante(e: &Estado, chat: &str, m: &Mensaje) {
         return;
     }
     if let Some(c) = e.datos.chats.get(&chat) {
-        if c.silenciado || c.bloqueado {
+        // En un chat silenciado siguen avisando las menciones y las respuestas a lo mío, como en el teléfono.
+        if c.bloqueado || (c.silenciado && !me_habla(e, &chat, m)) {
             return;
         }
     }
@@ -91,10 +87,25 @@ pub fn mensaje_entrante(e: &Estado, chat: &str, m: &Mensaje) {
     encolar(Aviso { nombre_chat: e.nombre_de(&chat), chat, autor, texto: resumen(m), grupo, llamada: false });
 }
 
+/// ¿Es un mensaje de grupo que me menciona o responde a uno mío?
+fn me_habla(e: &Estado, chat: &str, m: &Mensaje) -> bool {
+    if !chat.ends_with("@g.us") {
+        return false;
+    }
+    let numero = |j: &str| j.split(['@', ':']).next().unwrap_or("").to_string();
+    let yo = numero(&e.datos.yo);
+    m.cita.as_ref().is_some_and(|c| c.de_mi)
+        || m.texto.split('@').skip(1).any(|t| {
+            let n: String = t.chars().take_while(char::is_ascii_digit).collect();
+            // La mención puede venir con mi número o con mi LID.
+            n.len() >= 5 && (n == yo || numero(&e.normalizar(&format!("{n}@lid"))) == yo)
+        })
+}
+
 /// Llamar desde `conexion::registrar_llamada` en la rama `CallAction::Offer` (con el estado bloqueado).
 /// `jid` ya normalizado; `ts` en segundos.
 pub fn llamada_entrante(e: &Estado, jid: &str, video: bool, ts: i64) {
-    if ts > 0 && ahora() - ts > 60 {
+    if (ts > 0 && ahora() - ts > 60) || e.datos.chats.get(jid).is_some_and(|c| c.sin_llamadas) {
         return;
     }
     let texto = if video { "Videollamada entrante" } else { "Llamada de voz entrante" };
@@ -110,7 +121,8 @@ pub fn llamada_entrante(e: &Estado, jid: &str, video: bool, ts: i64) {
 
 /// Texto corto de un mensaje para la notificación.
 fn resumen(m: &Mensaje) -> String {
-    let texto = m.texto.trim();
+    let texto = crate::formato::plano(m.texto.trim(), &|_| None);
+    let texto = texto.trim();
     let Some(media) = &m.media else { return texto.to_string() };
     let (emoji, nombre) = match media.tipo {
         TipoMedia::Imagen => ("📷", "Foto"),
@@ -133,36 +145,33 @@ fn recortar(s: &str) -> String {
     r
 }
 
-/// Lo que se manda al sistema.
-struct Notif {
-    chat: String,
-    titulo: String,
-    cuerpo: String,
-    icono: Option<PathBuf>,
-    sonido: bool,
-    llamada: bool,
-}
-
 /// ¿Están activadas las notificaciones de llamadas? (misma regla que Ajustes > Notificaciones > Llamadas).
-fn llamadas_activadas(hasta: i64) -> bool {
+pub fn llamadas_activadas(hasta: i64) -> bool {
     hasta == 0 || (hasta != i64::MAX && hasta < ahora())
 }
 
-/// La interfaz lo llama en cada cuadro (al principio de `App::ui`).
+/// La app lo llama en cada vuelta de `App::logic` (también con la ventana oculta o minimizada).
 pub fn atender(app: &mut App, ctx: &egui::Context) {
-    // 1) Clics en notificaciones: ventana al frente y abrir ese chat.
-    let clics: Vec<String> = CLICS.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default();
-    if let Some(chat) = clics.last() {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        app.seccion = Seccion::Chats;
-        app.abrir_chat(chat);
-        if let Ok(mut c) = CONTEO.lock() {
-            c.get_or_insert_with(HashMap::new).remove(chat);
+    // 1) Clics en notificaciones y en la bandeja del sistema.
+    for p in escritorio::peticiones() {
+        match p {
+            Peticion::Mostrar => app.mostrar_ventana(ctx),
+            Peticion::Alternar => {
+                let delante = ctx.input(|i| i.viewport().focused).unwrap_or(false);
+                if delante && !app.oculta { app.ocultar_ventana(ctx) } else { app.mostrar_ventana(ctx) }
+            }
+            Peticion::AbrirChat(chat) => {
+                app.mostrar_ventana(ctx);
+                app.seccion = Seccion::Chats;
+                app.abrir_chat(&chat);
+                escritorio::cerrar(&chat);
+            }
+            Peticion::MarcarLeido(chat) => app.marcar_leido(&chat),
+            Peticion::Salir => app.salir(ctx),
         }
     }
 
-    let enfocada = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+    let enfocada = !app.oculta && ctx.input(|i| i.viewport().focused).unwrap_or(true);
     let abierto = app.estado.lock().map(|e| e.abierto.clone()).unwrap_or(None);
     let viendo = |chat: &str| enfocada && app.seccion == Seccion::Chats && abierto.as_deref() == Some(chat);
 
@@ -174,12 +183,14 @@ pub fn atender(app: &mut App, ctx: &egui::Context) {
                     mapa.remove(a);
                 }
             }
+            escritorio::cerrar(a);
         }
     }
 
     // 2) Avisos nuevos.
     let avisos: Vec<Aviso> = PENDIENTES.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
-    if avisos.is_empty() {
+    // Con la app bloqueada no se enseña nada de los chats.
+    if avisos.is_empty() || app.estado.lock().unwrap().bloqueada {
         return;
     }
     let l = crate::ui::ajustes::ajustes_locales(ctx);
@@ -189,7 +200,7 @@ pub fn atender(app: &mut App, ctx: &egui::Context) {
             if enfocada || !llamadas_activadas(l.llamadas_silencio_hasta) {
                 continue;
             }
-            mostrar(Notif {
+            mostrar(Notificacion {
                 icono: icono_de(&a.chat),
                 titulo: a.nombre_chat,
                 cuerpo: a.texto,
@@ -226,20 +237,27 @@ pub fn atender(app: &mut App, ctx: &egui::Context) {
             (n, true) => format!("{n} mensajes nuevos\n{}", recortar(&a.texto)),
             (n, false) => format!("{n} mensajes nuevos"),
         };
-        mostrar(Notif { icono: icono_de(&a.chat), titulo, cuerpo, chat: a.chat, sonido: l.notif_sonido[tipo], llamada: false });
+        mostrar(Notificacion { icono: icono_de(&a.chat), titulo, cuerpo, chat: a.chat, sonido: l.notif_sonido[tipo], llamada: false });
     }
 }
 
 /// Notificación de prueba (botón "Enviar" de Ajustes > Notificaciones).
 pub fn prueba() {
-    mostrar(Notif {
-        chat: String::new(),
-        titulo: "WhatsApp".into(),
-        cuerpo: "Esta es una notificación de prueba.".into(),
-        icono: None,
-        sonido: true,
-        llamada: false,
-    });
+    simple("WhatsApp", "Esta es una notificación de prueba.");
+}
+
+fn de_la_app(titulo: &str, cuerpo: &str) -> Notificacion {
+    Notificacion { titulo: titulo.into(), cuerpo: cuerpo.into(), icono: icono_app(), sonido: true, ..Default::default() }
+}
+
+/// Notificación suelta de la propia app (no es de ningún chat).
+pub fn simple(titulo: &str, cuerpo: &str) {
+    mostrar(de_la_app(titulo, cuerpo));
+}
+
+/// Como [`simple`], pero no vuelve hasta que está puesta (para avisar justo antes de terminar).
+pub fn simple_y_esperar(titulo: &str, cuerpo: &str) {
+    let _ = mostrar(de_la_app(titulo, cuerpo)).join();
 }
 
 /// Foto del contacto/grupo si está en caché; si no, el icono de la app.
@@ -261,84 +279,24 @@ fn icono_app() -> Option<PathBuf> {
 }
 
 // ---------------------------------------------------------------------------
-// Linux: notify-send
+// Linux: D-Bus, o `notify-send` si no se puede
 // ---------------------------------------------------------------------------
 
-/// El cuerpo admite marcado (negritas…) en varios escritorios: se escapan &, < y >.
 #[cfg(target_os = "linux")]
-fn escapar(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-}
-
-#[cfg(target_os = "linux")]
-fn mostrar(n: Notif) {
-    use std::io::{BufRead, BufReader};
-    use std::process::Stdio;
-
+fn mostrar(n: Notificacion) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let anterior = if n.chat.is_empty() {
-            None
-        } else {
-            IDS.lock().ok().and_then(|m| m.as_ref().and_then(|m| m.get(&n.chat).copied()))
-        };
+        let Err(motivo) = escritorio::notificar(&n) else { return };
+        // Sin esperar clics (`-A` deja el proceso vivo hasta que se cierra la notificación).
         let mut cmd = crate::sistema::programa("notify-send");
-        cmd.arg("-a").arg("WhatsApp Rust");
+        cmd.args(["-a", "WhatsApp Rust"]);
         if let Some(i) = &n.icono {
             cmd.arg("-i").arg(i);
         }
-        cmd.arg("-c").arg(if n.llamada { "im" } else { "im.received" });
-        cmd.arg("-h").arg("string:desktop-entry:whatsapp-rust");
-        if n.sonido {
-            cmd.arg("-h").arg(if n.llamada { "string:sound-name:phone-incoming-call" } else { "string:sound-name:message-new-instant" });
-        } else {
-            cmd.arg("-h").arg("boolean:suppress-sound:true");
+        cmd.arg("--").arg(&n.titulo).arg(n.cuerpo.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"));
+        if let Err(e) = cmd.status() {
+            log::warn!("notificación: {motivo}; tampoco con notify-send: {e}");
         }
-        if !n.chat.is_empty() {
-            // Reemplazar la anterior del mismo chat (Notify-OSD con la pista; GNOME/KDE con -r).
-            cmd.arg("-h").arg(format!("string:x-canonical-private-synchronous:{}", n.chat));
-            if let Some(id) = anterior {
-                cmd.arg("-r").arg(id.to_string());
-            }
-            // Clic en el cuerpo → "default"; botón "Abrir" → "abrir". -A implica esperar (-w).
-            cmd.arg("-A").arg("default=Abrir").arg("-A").arg("abrir=Abrir").arg("-w");
-        }
-        cmd.arg("-p").arg("--").arg(&n.titulo).arg(escapar(&n.cuerpo));
-        let mut hijo = match cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
-            Ok(h) => h,
-            Err(e) => {
-                log::warn!("notificación: no se pudo lanzar notify-send: {e}");
-                return;
-            }
-        };
-        if let Some(salida) = hijo.stdout.take() {
-            let mut con_id = false;
-            for linea in BufReader::new(salida).lines() {
-                let Ok(linea) = linea else { break };
-                let linea = linea.trim();
-                // Primera línea con -p: el id de la notificación.
-                if !con_id {
-                    if let Ok(id) = linea.parse::<u32>() {
-                        con_id = true;
-                        if !n.chat.is_empty() {
-                            if let Ok(mut m) = IDS.lock() {
-                                m.get_or_insert_with(HashMap::new).insert(n.chat.clone(), id);
-                            }
-                        }
-                        continue;
-                    }
-                }
-                if (linea == "default" || linea == "abrir") && !n.chat.is_empty() {
-                    if let Ok(mut c) = CLICS.lock() {
-                        if !c.contains(&n.chat) {
-                            c.push(n.chat.clone());
-                        }
-                    }
-                    estado::redibujar();
-                }
-            }
-        }
-        let _ = hijo.wait();
-    });
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -346,7 +304,7 @@ fn mostrar(n: Notif) {
 // ---------------------------------------------------------------------------
 
 #[cfg(not(target_os = "linux"))]
-fn mostrar(n: Notif) {
+fn mostrar(n: Notificacion) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut aviso = notify_rust::Notification::new();
         aviso.summary(&n.titulo).body(&n.cuerpo).appname("WhatsApp Rust");
@@ -358,7 +316,7 @@ fn mostrar(n: Notif) {
         if let Err(e) = aviso.show() {
             log::warn!("notificación: {e}");
         }
-    });
+    })
 }
 
 /// Windows: foto del contacto en el aviso. (macOS usa siempre el icono de la app.)
@@ -371,3 +329,26 @@ fn poner_imagen(aviso: &mut notify_rust::Notification, icono: &Option<PathBuf>) 
 
 #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
 fn poner_imagen(_aviso: &mut notify_rust::Notification, _icono: &Option<PathBuf>) {}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+    use crate::estado::{Cita, Datos};
+
+    #[test]
+    fn un_grupo_silenciado_solo_avisa_si_me_hablan() {
+        let mut e = Estado::nuevo(Datos { yo: "573000000000@s.whatsapp.net".into(), ..Default::default() });
+        e.datos.lid_a_pn.insert("88877766655@lid".into(), "573000000000@s.whatsapp.net".into());
+        let m = |t: &str| Mensaje { texto: t.into(), ..Default::default() };
+        for si in ["oye @573000000000 mira", "@88877766655 ven"] {
+            assert!(me_habla(&e, "1@g.us", &m(si)), "{si}");
+        }
+        for no in ["hola a todos", "@573009998877 mira", "correo@573.com", "@", "vale 573000000000"] {
+            assert!(!me_habla(&e, "1@g.us", &m(no)), "{no}");
+        }
+        let cita = |de_mi| Some(Cita { id: "x".into(), autor_jid: String::new(), de_mi, texto: String::new(), media: None });
+        assert!(me_habla(&e, "1@g.us", &Mensaje { cita: cita(true), ..m("sí") }));
+        assert!(!me_habla(&e, "1@g.us", &Mensaje { cita: cita(false), ..m("sí") }));
+        assert!(!me_habla(&e, "573001112233@s.whatsapp.net", &Mensaje { cita: cita(true), ..m("sí") }), "un chat de dos silenciado no avisa nunca");
+    }
+}

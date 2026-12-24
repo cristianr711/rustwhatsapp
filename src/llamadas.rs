@@ -11,7 +11,7 @@
 //! `videollamada.rs` (x264enc / avdec_h264 con gst-launch).
 
 use std::io::{Read, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -34,6 +34,8 @@ static PETICION_VIDEO: Mutex<Option<VideoUpgradeToken>> = Mutex::new(None);
 /// El video se encendió solo para compartir pantalla (la cámara estaba apagada): al dejar de
 /// compartir se apaga el video en vez de volver a la cámara.
 static VIDEO_SOLO_PANTALLA: AtomicBool = AtomicBool::new(false);
+/// Se colgó mientras la llamada todavía se estaba estableciendo: al terminar de hacerlo, se corta.
+static CANCELADA: AtomicBool = AtomicBool::new(false);
 /// Procesos de micrófono y altavoz de la llamada en curso.
 static AUDIO: Mutex<Option<Audio>> = Mutex::new(None);
 
@@ -244,7 +246,15 @@ fn vigilar(handle: CallHandle, estado: Compartido) {
         if let Some((jid, entrante, video, inicio)) = fin {
             let duracion = inicio.map(|i| i.elapsed().as_secs() as i64).unwrap_or(0);
             let mut e = estado.lock().unwrap();
-            e.agregar_llamada(estado::Llamada { jid, ts: chrono::Utc::now().timestamp(), entrante, video, perdida: false, duracion });
+            // La entrante ya se apuntó al empezar a sonar: se completa en vez de repetirla.
+            let ts = chrono::Utc::now().timestamp();
+            match e.llamada_reciente_mut(&jid, ts, duracion + 300).filter(|l| l.entrante && entrante) {
+                Some(l) => {
+                    l.duracion = duracion;
+                    l.perdida = inicio.is_none();
+                }
+                None => e.agregar_llamada(estado::Llamada { jid, ts, entrante, video, perdida: false, duracion }),
+            }
             e.aviso = Some(match motivo.lock().unwrap().take() {
                 Some(m) if inicio.is_none() => format!("Llamada finalizada: {m}"),
                 _ => "Llamada finalizada".into(),
@@ -286,9 +296,10 @@ pub fn al_recibir(estado: &Compartido, inc: &IncomingCall) -> bool {
 
 /// Llamar a `jid` (voz; `video` se marca pero por ahora va solo con audio).
 pub async fn llamar(client: Arc<Client>, estado: Compartido, jid: String, video: bool) -> Result<(), String> {
-    if ACTUAL.lock().unwrap().is_some() {
+    if ACTUAL.lock().unwrap().is_some() || estado.lock().unwrap().llamada.is_some() {
         return Err("ya hay una llamada en curso".into());
     }
+    CANCELADA.store(false, Ordering::SeqCst);
     let destino: whatsapp_rust::Jid = jid.parse().map_err(|_| "número no válido".to_string())?;
     poner_estado(
         &estado,
@@ -320,6 +331,10 @@ pub async fn llamar(client: Arc<Client>, estado: Compartido, jid: String, video:
         Ok(h) => {
             log::info!("llamada {} iniciada, fase={:?}", h.call_id(), h.phase());
             *ACTUAL.lock().unwrap() = Some(h.clone());
+            if CANCELADA.swap(false, Ordering::SeqCst) {
+                // Se colgó antes de que terminara de salir: sin esto le seguiría sonando al otro.
+                let _ = h.terminate().await;
+            }
             vigilar(h, estado);
             Ok(())
         }
@@ -336,8 +351,17 @@ pub async fn llamar(client: Arc<Client>, estado: Compartido, jid: String, video:
 /// Contestar la llamada entrante.
 pub async fn contestar(client: Arc<Client>, estado: Compartido) -> Result<(), String> {
     let Some(inc) = ENTRANTE.lock().unwrap().take() else { return Err("la llamada ya terminó".into()) };
+    CANCELADA.store(false, Ordering::SeqCst);
     cambiar_fase(&estado, "Conectando…", false);
-    let (fuente, sumidero) = abrir_audio()?;
+    let (fuente, sumidero) = match abrir_audio() {
+        Ok(a) => a,
+        Err(e) => {
+            // Sin micrófono o altavoz no se puede hablar: se cuelga en vez de dejar la ventana trabada.
+            poner_estado(&estado, None);
+            let _ = client.voip().reject(&inc).await;
+            return Err(e);
+        }
+    };
     let voip = client.voip();
     let es_video = matches!(&inc.action, CallAction::Offer { is_video: true, .. });
     let mut aceptar = voip.accept(&inc).audio(fuente, sumidero);
@@ -359,6 +383,9 @@ pub async fn contestar(client: Arc<Client>, estado: Compartido) -> Result<(), St
                 l.video_remoto = es_video;
             }
             *ACTUAL.lock().unwrap() = Some(h.clone());
+            if CANCELADA.swap(false, Ordering::SeqCst) {
+                let _ = h.terminate().await;
+            }
             vigilar(h, estado);
             Ok(())
         }
@@ -389,7 +416,10 @@ pub async fn colgar(client: Arc<Client>, estado: Compartido) -> Result<(), Strin
             let _ = h.terminate().await;
             Ok(())
         }
-        None => rechazar(client, estado).await,
+        None => {
+            CANCELADA.store(true, Ordering::SeqCst);
+            rechazar(client, estado).await
+        }
     }
 }
 

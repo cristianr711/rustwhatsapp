@@ -347,11 +347,6 @@ pub fn cambiar_fuente(pantalla: bool) -> Result<(), String> {
     }
 }
 
-/// ¿El video que mando es la pantalla?
-pub fn compartiendo_pantalla() -> bool {
-    EN_PANTALLA.load(Ordering::Relaxed) && camara_encendida()
-}
-
 /// Solo vista de la cámara (para "Cámara" del menú de adjuntar: tomar una foto). 640x480, en espejo.
 pub fn abrir_vista() -> Result<(), String> {
     const W: usize = 640;

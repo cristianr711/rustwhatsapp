@@ -7,7 +7,7 @@
 //! Protocolo: una petición JSON por línea `{"metodo": "...", "params": {...}}` y una respuesta
 //! JSON por línea: `{"ok": true, "resultado": ...}` o `{"ok": false, "error": "..."}`.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
@@ -62,7 +62,6 @@ fn token_esperado() -> Option<&'static str> {
     None
 }
 use std::path::PathBuf;
-use std::sync::MutexGuard;
 use std::time::Duration;
 
 use chrono::TimeZone;
@@ -70,7 +69,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::conexion::{AccionChat, Comando};
-use crate::estado::{self, Cita, Compartido, Estado, Fase};
+use crate::estado::{self, Cita, Compartido, Estado, Fase, Guarda};
 
 /// Tamaño máximo de una petición (una línea).
 const MAX_LINEA: u64 = 1 << 20;
@@ -84,6 +83,40 @@ pub fn ruta_socket() -> PathBuf {
             PathBuf::from(format!("/tmp/whatsapp-rust-{}.sock", estado::seguro(&usuario)))
         }
     }
+}
+
+/// Le pide a la app que ya está abierta que muestre su ventana. `false` si no contesta nadie.
+pub fn mostrar_la_otra() -> bool {
+    preguntar("mostrar").is_some()
+}
+
+/// ¿La app que está abierta es la 0.1.3 o una anterior? Esas no usan el candado de `instancia`: solo se
+/// las reconoce porque contestan que no conocen el método.
+pub fn hay_version_vieja() -> bool {
+    preguntar("version").is_some_and(|r| es_vieja(&r))
+}
+
+fn es_vieja(respuesta: &Value) -> bool {
+    respuesta["error"].as_str().is_some_and(|e| e.starts_with("Método desconocido"))
+}
+
+/// Manda una petición sin parámetros a la app que está abierta y espera su respuesta.
+fn preguntar(metodo: &str) -> Option<Value> {
+    #[cfg(unix)]
+    let flujo = UnixStream::connect(ruta_socket());
+    #[cfg(windows)]
+    let flujo = std::net::TcpStream::connect(("127.0.0.1", PUERTO_WINDOWS));
+    let mut flujo = flujo.ok()?;
+    flujo.tiempo_lectura(Some(Duration::from_secs(2)));
+    #[cfg(windows)]
+    let token = std::fs::read_to_string(crate::estado::dir_base().join("control.token")).unwrap_or_default();
+    #[cfg(unix)]
+    let token = "";
+    let peticion = json!({"metodo": metodo, "token": token}).to_string() + "\n";
+    std::io::Write::write_all(&mut flujo, peticion.as_bytes()).ok()?;
+    let mut linea = String::new();
+    BufReader::new(flujo).take(MAX_LINEA).read_line(&mut linea).ok()?;
+    serde_json::from_str(&linea).ok()
 }
 
 /// Arranca el servidor de control en un hilo propio. Si falla, solo lo registra en el log
@@ -124,11 +157,18 @@ fn servir(ruta: &PathBuf, estado: Compartido, tx: UnboundedSender<Comando>) -> s
         }
     }
     if ruta.exists() {
-        // ¿Hay otra instancia escuchando? Entonces no le quitamos el socket.
-        if UnixStream::connect(ruta).is_ok() {
-            return Err(std::io::Error::other("ya hay otra instancia con el socket de control abierto"));
+        // ¿Hay otra instancia escuchando? Al cambiar de cuenta la anterior tarda un momento en
+        // cerrarse: se le espera antes de rendirse.
+        for intento in 0..25 {
+            if UnixStream::connect(ruta).is_err() {
+                break;
+            }
+            if intento == 24 {
+                return Err(std::io::Error::other("ya hay otra instancia con el socket de control abierto"));
+            }
+            std::thread::sleep(Duration::from_millis(400));
         }
-        std::fs::remove_file(ruta)?;
+        let _ = std::fs::remove_file(ruta);
     }
     let oyente = UnixListener::bind(ruta)?;
     std::fs::set_permissions(ruta, std::fs::Permissions::from_mode(0o600))?;
@@ -161,7 +201,7 @@ fn atender_cliente<F: Flujo>(flujo: F, estado: Compartido, tx: UnboundedSender<C
                 let params = peticion.get("params").cloned().unwrap_or_else(|| json!({}));
                 let token_ok = token_esperado().is_none_or(|t| peticion.get("token").and_then(Value::as_str) == Some(t));
                 if !token_ok {
-                    let _ = escritor.write_all(b"{\"ok\":false,\"error\":\"token incorrecto\"}\n");
+                    let _ = std::io::Write::write_all(&mut escritor, b"{\"ok\":false,\"error\":\"token incorrecto\"}\n");
                     return;
                 }
                 match despachar(&metodo, &params, &estado, &tx) {
@@ -173,7 +213,7 @@ fn atender_cliente<F: Flujo>(flujo: F, estado: Compartido, tx: UnboundedSender<C
         };
         let mut texto = respuesta.to_string();
         texto.push('\n');
-        if escritor.write_all(texto.as_bytes()).and_then(|_| escritor.flush()).is_err() {
+        if std::io::Write::write_all(&mut escritor, texto.as_bytes()).and_then(|_| std::io::Write::flush(&mut escritor)).is_err() {
             return;
         }
     }
@@ -183,8 +223,8 @@ fn atender_cliente<F: Flujo>(flujo: F, estado: Compartido, tx: UnboundedSender<C
 // Utilidades
 // ---------------------------------------------------------------------------
 
-fn bloquear(estado: &Compartido) -> MutexGuard<'_, Estado> {
-    estado.lock().unwrap_or_else(|e| e.into_inner())
+fn bloquear(estado: &Compartido) -> Guarda<'_, Estado> {
+    estado.lock().unwrap()
 }
 
 fn texto_param(params: &Value, clave: &str) -> Result<String, String> {
@@ -281,11 +321,11 @@ fn resolver_chat(e: &Estado, consulta: &str) -> Result<String, String> {
         }
         return Ok(jid);
     }
-    // 2. Número de teléfono ("+57 300 123 4567").
+    // 2. Número de teléfono ("+57 300 123 4567"). Pasa por la misma comprobación de restringidos.
     let digitos: String = consulta.chars().filter(|c| c.is_ascii_digit()).collect();
     let solo_numero = consulta.chars().all(|c| c.is_ascii_digit() || " +-().".contains(c));
     if solo_numero && digitos.len() >= 7 {
-        return Ok(format!("{digitos}@s.whatsapp.net"));
+        return resolver_chat(e, &format!("{digitos}@s.whatsapp.net"));
     }
     // 3. Por nombre (chats y contactos).
     let buscado = plano(consulta);
@@ -336,11 +376,23 @@ fn resolver_chat(e: &Estado, consulta: &str) -> Result<String, String> {
 // ---------------------------------------------------------------------------
 
 fn despachar(metodo: &str, params: &Value, estado: &Compartido, tx: &UnboundedSender<Comando>) -> Result<Value, String> {
+    if metodo == "mostrar" {
+        crate::escritorio::pedir(crate::escritorio::Peticion::Mostrar);
+        return Ok(json!({"mostrada": true}));
+    }
+    if metodo == "version" {
+        return Ok(json!({"version": env!("CARGO_PKG_VERSION")}));
+    }
+    // Con el bloqueo puesto, los chats tampoco se pueden leer ni usar desde fuera.
+    if metodo != "estado" && bloquear(estado).bloqueada {
+        return Err("La app está bloqueada con contraseña: desbloquéala primero en su ventana".into());
+    }
     match metodo {
         "estado" => m_estado(estado),
         "listar_chats" => m_listar_chats(params, estado),
         "leer_mensajes" => m_leer_mensajes(params, estado),
         "buscar_contacto" => m_buscar_contacto(params, estado),
+        "buscar_mensajes" => m_buscar_mensajes(params, estado),
         "enviar_mensaje" => m_enviar_mensaje(params, estado, tx),
         "marcar_leido" => m_marcar_leido(params, estado, tx),
         "enviar_archivo" => m_enviar_archivo(params, estado, tx),
@@ -459,6 +511,7 @@ fn m_leer_mensajes(params: &Value, estado: &Compartido) -> Result<Value, String>
                 "cita": cita,
                 "reacciones": reacciones,
                 "editado": m.editado,
+                "envio": estado_envio(m),
                 "reenviado": m.reenviado > 0,
                 "enlace": m.enlace.as_ref().map(|l| l.url.clone()),
             })
@@ -514,6 +567,30 @@ fn m_buscar_contacto(params: &Value, estado: &Compartido) -> Result<Value, Strin
     ))
 }
 
+/// Busca un texto en los mensajes de todos los chats (menos los restringidos).
+fn m_buscar_mensajes(params: &Value, estado: &Compartido) -> Result<Value, String> {
+    let texto = texto_param(params, "texto")?;
+    let limite = numero_param(params, "limite", 20, 80);
+    let v = crate::ui::buscar::ahora(estado, &texto);
+    Ok(Value::Array(
+        v.into_iter()
+            .take(limite)
+            .map(|m| json!({"jid": m.chat, "chat": m.nombre, "id": m.id, "autor": m.autor, "ts": fecha_local(m.ts), "texto": format!("{}{}{}", m.antes, m.hallado, m.despues)}))
+            .collect(),
+    ))
+}
+
+/// Cómo va un mensaje mío, para poder comprobar un envío.
+fn estado_envio(m: &estado::Mensaje) -> Option<&'static str> {
+    m.de_mi.then_some(match (m.fallido, m.envio) {
+        (true, _) => "fallido",
+        (_, 0) => "en_cola",
+        (_, 1) => "enviado",
+        (_, 2) => "entregado",
+        _ => "leido",
+    })
+}
+
 fn m_enviar_mensaje(params: &Value, estado: &Compartido, tx: &UnboundedSender<Comando>) -> Result<Value, String> {
     let consulta = texto_param(params, "chat")?;
     let texto = texto_param(params, "texto")?;
@@ -539,7 +616,8 @@ fn m_enviar_mensaje(params: &Value, estado: &Compartido, tx: &UnboundedSender<Co
     };
     mandar(tx, Comando::Enviar { chat: jid.clone(), texto, cita })?;
     let nombre = bloquear(estado).nombre_de(&jid);
-    Ok(json!({"enviado": true, "jid": jid, "nombre": nombre}))
+    // Todavía no ha salido: el estado real se ve en `leer_mensajes` (campo `envio`).
+    Ok(json!({"en_cola": true, "jid": jid, "nombre": nombre}))
 }
 
 fn m_marcar_leido(params: &Value, estado: &Compartido, tx: &UnboundedSender<Comando>) -> Result<Value, String> {
@@ -609,4 +687,17 @@ fn m_reaccionar(params: &Value, estado: &Compartido, tx: &UnboundedSender<Comand
     };
     mandar(tx, cmd)?;
     Ok(json!({"reaccion": emoji, "id": id}))
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn reconoce_a_las_versiones_viejas() {
+        // Lo que contesta la 0.1.3 a un método que no conoce.
+        assert!(es_vieja(&json!({"ok": false, "error": "Método desconocido: version"})));
+        assert!(!es_vieja(&json!({"ok": true, "resultado": {"version": "0.1.4"}})));
+        assert!(!es_vieja(&json!({"ok": false, "error": "token incorrecto"})));
+    }
 }

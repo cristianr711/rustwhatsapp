@@ -8,23 +8,29 @@
 //!                      `pub fn visor_imagen(app: &mut App, ctx: &Context)`.
 //! - `emojis.rs`     : `pub const CATEGORIAS: &[(&str /*nombre*/, &[&str])]` y búsqueda por nombre.
 //! - `secciones.rs`  : pantallas de Llamadas, Estados, Canales, Comunidades, Ajustes, Multimedia y QR.
-//! - `archivos.rs`   : selector de archivos nativo `pub fn selector(app: &mut App, ctx: &Context)`.
 
 // egui 0.38 renombró `Ui::id`, `Id::new`… los nombres viejos siguen funcionando.
 #![allow(deprecated)]
 
 pub mod adjuntar;
 pub mod ajustes;
-pub mod archivos;
+pub mod atajos;
+pub mod buscar;
+pub mod capas;
 pub mod chats;
 pub mod conversacion;
 #[allow(dead_code)]
 pub mod emojis;
 pub mod encuesta;
+pub mod evento;
 pub mod fondo_video;
+pub mod fuentes;
+pub mod grupos;
 #[allow(dead_code)]
 pub mod iconos;
+pub mod listas;
 pub mod llamada;
+pub mod menciones;
 pub mod info_chat;
 pub mod nuevo_chat;
 pub mod secciones;
@@ -33,8 +39,6 @@ pub mod video;
 pub mod visor;
 
 use std::collections::{HashMap, HashSet};
-use std::num::NonZero;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -44,10 +48,47 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::conexion::Comando;
 use crate::estado::{self, Avatar, Cita, Compartido, Fase, Media};
+use crate::sonido::{self, Reproductor};
 
 // ---------------------------------------------------------------------------
 // Paleta (medida de capturas reales de WhatsApp Web, tema oscuro).
 // ---------------------------------------------------------------------------
+/// Colores que el usuario no elige, pero que en un tema claro tienen que ser otros.
+fn segun_tema(oscuro: [u8; 3], claro: [u8; 3]) -> Color32 {
+    let [r, g, b] = if tema::con(|t| t.claro) { claro } else { oscuro };
+    Color32::from_rgb(r, g, b)
+}
+/// Contorno de botones, campos y tarjetas.
+#[allow(non_snake_case)]
+pub fn BORDE() -> Color32 {
+    segun_tema([0x3b, 0x3d, 0x3d], [0xd1, 0xd3, 0xd3])
+}
+/// Hueco de una imagen que aún no se ha cargado.
+#[allow(non_snake_case)]
+pub fn RELLENO() -> Color32 {
+    segun_tema([0x2a, 0x2c, 0x2c], [0xe2, 0xe4, 0xe4])
+}
+/// Franja entre bloques de los paneles de información.
+#[allow(non_snake_case)]
+pub fn BANDA() -> Color32 {
+    segun_tema([0x0e, 0x0f, 0x0f], [0xef, 0xf0, 0xf0])
+}
+/// Letra del aviso "cifrados de extremo a extremo".
+#[allow(non_snake_case)]
+pub fn AVISO_CIFRADO() -> Color32 {
+    segun_tema([0xff, 0xd2, 0x79], [0x7a, 0x5a, 0x10])
+}
+/// Iconos grandes y texto apagado de las pantallas vacías.
+#[allow(non_snake_case)]
+pub fn GRIS_VACIO() -> Color32 {
+    segun_tema([0x6b, 0x6e, 0x6e], [0x9a, 0x9d, 0x9d])
+}
+/// Fondo de la palabra encontrada al buscar en un chat.
+#[allow(non_snake_case)]
+pub fn RESALTADO() -> Color32 {
+    segun_tema([0x6b, 0x5a, 0x10], [0xff, 0xe9, 0x8a])
+}
+
 // Cada color lee el tema activo (ver tema.rs).
 #[allow(non_snake_case)]
 #[inline]
@@ -189,45 +230,8 @@ pub fn negrita(t: f32) -> FontId {
     FontId::new(t, FontFamily::Name("negrita".into()))
 }
 
-fn cargar_fuentes(ctx: &egui::Context) {
-    let mut f = egui::FontDefinitions::default();
-    let leer = |r: &str| std::fs::read(r).ok();
-    let mut normal = Vec::new();
-    let mut gruesa = Vec::new();
-    if let Some(b) = leer("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf") {
-        f.font_data.insert("noto".into(), Arc::new(egui::FontData::from_owned(b)));
-        normal.push("noto".to_string());
-    }
-    if let Some(b) = leer("/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf") {
-        f.font_data.insert("noto-b".into(), Arc::new(egui::FontData::from_owned(b)));
-        gruesa.push("noto-b".to_string());
-    }
-    if let Some(b) = leer("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf") {
-        f.font_data.insert("dejavu".into(), Arc::new(egui::FontData::from_owned(b)));
-    }
-    if let Some(b) = leer("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf") {
-        f.font_data.insert("emoji-color".into(), Arc::new(egui::FontData::from_owned(b)));
-    }
-    let prop = f.families.entry(FontFamily::Proportional).or_default();
-    // Noto Sans primero, luego emojis a color (antes que DejaVu, que trae emojis en blanco y negro).
-    let mut lista: Vec<String> = normal.clone();
-    for extra in ["emoji-color", "dejavu"] {
-        if f.font_data.contains_key(extra) {
-            lista.push(extra.to_string());
-        }
-    }
-    lista.extend(prop.iter().cloned());
-    // Orden: Noto Sans, emoji a color, DejaVu (símbolos), fuentes por defecto de egui.
-    lista.dedup();
-    *prop = lista.clone();
-    let mut neg = gruesa;
-    neg.extend(lista);
-    f.families.insert(FontFamily::Name("negrita".into()), neg);
-    ctx.set_fonts(f);
-}
-
 pub fn aplicar_estilo(ctx: &egui::Context) {
-    cargar_fuentes(ctx);
+    fuentes::cargar(ctx);
     aplicar_visuales(ctx);
     ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = vec2(8.0, 4.0);
@@ -294,20 +298,6 @@ pub struct Textura {
     pub cuadros: Vec<(TextureHandle, u32)>,
 }
 
-pub struct Reproductor {
-    pub id: String,
-    pub jugador: rodio::Player,
-    pub duracion: f32,
-}
-
-/// Selector de archivos abierto (para adjuntar).
-pub struct SelectorArchivos {
-    pub dir: PathBuf,
-    pub solo_imagenes: bool,
-    pub chat: String,
-    pub texto: String,
-}
-
 pub struct App {
     pub estado: Compartido,
     pub tx: UnboundedSender<Comando>,
@@ -343,10 +333,38 @@ pub struct App {
     pub tema_version: u64,
     pub dispositivo: Option<rodio::MixerDeviceSink>,
     pub reproductor: Option<Reproductor>,
+    /// Velocidad elegida para los mensajes de voz (se mantiene de uno a otro).
+    pub velocidad: f32,
+    /// Timbre o tono de llamada sonando: (es entrante, reproductor).
+    tono: Option<(bool, rodio::Player)>,
+    /// Mensaje bajo el puntero (para los atajos del teclado).
+    pub apuntado: Option<String>,
+    /// Lista de miembros abierta al escribir "@".
+    pub mencion: Option<menciones::Mencion>,
     pub visor: Option<(String, Media)>,
-    pub selector: Option<SelectorArchivos>,
     pub aviso_desde: Option<Instant>,
     pub leidos_enviados: HashSet<String>,
+    /// Chat al que pertenece lo escrito en `entrada` (para guardar su borrador al cambiar de chat).
+    pub entrada_de: Option<String>,
+    /// "N mensajes no leídos": (chat, id del primero sin leer, cuántos).
+    pub divisor: Option<(String, String, u32)>,
+    /// Último mensaje visto con la lista abajo del todo: (chat, id).
+    pub visto_abajo: Option<(String, String)>,
+    /// Última vez que se usó la app (bloqueo automático).
+    pub ultimo_uso: Instant,
+    /// La ventana está escondida en la bandeja.
+    pub oculta: bool,
+    /// Se eligió "Salir": cerrar de verdad, sin quedarse en la bandeja.
+    saliendo: bool,
+    /// Se abrió con `--oculto` (inicio de sesión del equipo).
+    pub arrancar_oculta: bool,
+    /// Chats sin leer que ya muestran el título y la bandeja.
+    sin_leer: Option<usize>,
+    // Cálculos que se reutilizan mientras no cambie el estado.
+    cache_chat: Option<(conversacion::ClaveDatos, std::rc::Rc<conversacion::DatosChat>)>,
+    alturas: conversacion::Alturas,
+    cache_riel: Option<(u64, i64, (usize, bool, bool, String))>,
+    cache_lista: Option<(chats::ClaveLista, std::rc::Rc<chats::DatosLista>)>,
 }
 
 impl App {
@@ -400,13 +418,28 @@ impl App {
             ctx_anim: None,
             pedidas: HashSet::new(),
             cuadro: 0,
-            tema_version: tema::version(),
+            tema_version: 0,
             dispositivo: None,
             reproductor: None,
+            velocidad: 1.0,
+            tono: None,
+            apuntado: None,
+            mencion: None,
             visor: None,
-            selector: None,
             aviso_desde: None,
             leidos_enviados: HashSet::new(),
+            entrada_de: None,
+            divisor: None,
+            visto_abajo: None,
+            ultimo_uso: Instant::now(),
+            oculta: false,
+            saliendo: false,
+            arrancar_oculta: false,
+            sin_leer: None,
+            cache_chat: None,
+            alturas: Default::default(),
+            cache_riel: None,
+            cache_lista: None,
         }
     }
 
@@ -422,14 +455,24 @@ impl App {
     /// Abre un chat: lo marca como leído (local y en el servidor) y baja al final.
     pub fn abrir_chat(&mut self, id: &str) {
         let mut e = self.estado.lock().unwrap();
+        // Un chat restringido solo se abre desde "Chats restringidos" (después de poner el código): ni
+        // desde la búsqueda de contactos, ni desde una mención o una llamada.
+        if e.datos.chats.get(id).is_some_and(|c| c.bloqueado) && !self.ver_restringidos {
+            e.aviso = Some("Ese chat está restringido. Escribe tu código secreto en el buscador para abrirlo.".into());
+            return;
+        }
         let mut por_leer = Vec::new();
+        self.divisor = None;
         let pedir_historial = e.datos.chats.get(id).map(|c| c.tiene_media_vieja()).unwrap_or(false)
             && e.historial_pedido.insert(id.to_string());
         if let Some(c) = e.datos.chats.get_mut(id) {
             if c.no_leidos > 0 {
-                for m in c.mensajes.iter().rev().filter(|m| !m.de_mi).take(c.no_leidos.min(50) as usize) {
+                let sin_leer = || c.mensajes.iter().rev().filter(|m| !m.de_mi);
+                for m in sin_leer().take(c.no_leidos.min(50) as usize) {
                     por_leer.push((m.id.clone(), m.autor_jid.clone()));
                 }
+                // Línea "N mensajes no leídos" encima del primero sin leer.
+                self.divisor = sin_leer().take(c.no_leidos as usize).last().map(|m| (id.to_string(), m.id.clone(), c.no_leidos));
             }
             c.no_leidos = 0;
         }
@@ -456,9 +499,25 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        if let Ok(mut e) = self.estado.lock() {
-            e.sucio = true;
-            e.guardar_si_hace_falta();
+        // Lo que estaba a medio escribir queda como borrador.
+        let abierto = self.entrada_de.clone();
+        conversacion::cambiar_borrador(self, abierto.as_deref());
+        crate::envios::terminar_de_preparar();
+        self.estado.lock().unwrap().sucio = true;
+        estado::guardar(&self.estado);
+        // "Mantener la sesión iniciada" sin marcar: al cerrar la app se cierra también la sesión.
+        let vinculado = !self.estado.lock().unwrap().datos.yo.is_empty();
+        if vinculado && self.ctx_anim.as_ref().is_some_and(|c| !ajustes::ajustes_locales(c).mantener_sesion) {
+            self.enviar(Comando::CerrarSesion);
+            // Se espera a que el servidor lo sepa y se borren las claves (unos 2 s; sin conexión, 6 como mucho).
+            let claves = estado::dir_datos().join("sesion.db");
+            for _ in 0..60 {
+                std::thread::sleep(Duration::from_millis(100));
+                if self.estado.lock().unwrap().datos.yo.is_empty() && !claves.exists() {
+                    break;
+                }
+            }
+            estado::guardar(&self.estado);
         }
     }
 }
@@ -557,6 +616,12 @@ pub fn tamano(b: u64) -> String {
 pub fn color_nombre(jid: &str) -> Color32 {
     let h = jid.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
     COLORES_NOMBRE[(h as usize) % COLORES_NOMBRE.len()]
+}
+
+/// Minúsculas y sin tildes, letra por letra (para buscar "jose" y encontrar "José"). Conserva el
+/// número de caracteres: la posición en el resultado sirve para el texto original.
+pub fn sin_tildes(s: &str) -> String {
+    s.chars().map(|c| chats::sin_tilde(c.to_lowercase().next().unwrap_or(c))).collect()
 }
 
 /// Texto de una línea truncado con "…" al ancho dado.
@@ -756,7 +821,10 @@ impl App {
 
 impl App {
     fn atender_audio(&mut self, ctx: &egui::Context) {
-        let listo = self.estado.lock().unwrap().audio_listo.take();
+        let listo = {
+            let mut e = self.estado.lock().unwrap();
+            if e.audio_listo.is_some() { e.audio_listo.take() } else { None }
+        };
         if let Some(a) = &listo {
             if std::env::var_os("WHATSAPP_SIN_SONIDO").is_some() {
                 eprintln!(
@@ -770,31 +838,90 @@ impl App {
             }
         }
         if let Some(a) = listo {
-            if self.dispositivo.is_none() {
-                match rodio::DeviceSinkBuilder::open_default_sink() {
-                    Ok(mut d) => {
-                        d.log_on_drop(false);
-                        self.dispositivo = Some(d);
+            let v = self.velocidad;
+            if let Some(d) = self.salida() {
+                if let Some(r) = Reproductor::nuevo(d, a.id, a.muestras, a.canales, a.frecuencia, v) {
+                    if let Some(viejo) = self.reproductor.replace(r) {
+                        viejo.jugador.stop();
                     }
-                    Err(e) => self.estado.lock().unwrap().aviso = Some(format!("No hay salida de audio: {e}")),
                 }
-            }
-            if let (Some(d), Some(c), Some(f)) = (&self.dispositivo, NonZero::new(a.canales), NonZero::new(a.frecuencia)) {
-                if let Some(r) = self.reproductor.take() {
-                    r.jugador.stop();
-                }
-                let duracion = a.muestras.len() as f32 / (a.canales as f32 * a.frecuencia as f32);
-                let jugador = rodio::Player::connect_new(d.mixer());
-                jugador.append(rodio::buffer::SamplesBuffer::new(c, f, a.muestras));
-                self.reproductor = Some(Reproductor { id: a.id, jugador, duracion });
             }
         }
         if let Some(r) = &self.reproductor {
             if r.jugador.empty() {
+                // Terminó: si el siguiente mensaje también es de voz, sigue solo (como WhatsApp).
+                let id = r.id.clone();
                 self.reproductor = None;
+                if let Some((sig, md)) = atajos::voz_siguiente(self, &id) {
+                    self.pulsar_audio(&sig, &md);
+                }
             } else if !r.jugador.is_paused() {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
+        }
+    }
+
+    /// Salida de audio (se abre la primera vez que hace falta).
+    fn salida(&mut self) -> Option<&rodio::MixerDeviceSink> {
+        if self.dispositivo.is_none() {
+            match rodio::DeviceSinkBuilder::open_default_sink() {
+                Ok(mut d) => {
+                    d.log_on_drop(false);
+                    self.dispositivo = Some(d);
+                }
+                Err(e) => self.estado.lock().unwrap().aviso = Some(format!("No hay salida de audio: {e}")),
+            }
+        }
+        self.dispositivo.as_ref()
+    }
+
+    /// Siguiente velocidad del mensaje de voz (`+1` más rápido, `-1` más lento, `0` = la próxima en círculo).
+    pub fn cambiar_velocidad(&mut self, sentido: i32) {
+        let v = sonido::VELOCIDADES;
+        let i = v.iter().position(|x| (*x - self.velocidad).abs() < 0.01).unwrap_or(0) as i32;
+        let n = v.len() as i32;
+        self.velocidad = v[if sentido == 0 { (i + 1) % n } else { (i + sentido).clamp(0, n - 1) } as usize];
+        if let (Some(r), Some(d)) = (&mut self.reproductor, &self.dispositivo) {
+            let p = r.posicion();
+            r.poner(d, p, self.velocidad);
+        }
+    }
+
+    /// Salta a una parte (0..1) del audio que está sonando.
+    pub fn saltar_audio(&mut self, parte: f32) {
+        if let (Some(r), Some(d)) = (&mut self.reproductor, &self.dispositivo) {
+            let (p, v) = (r.duracion * parte.clamp(0.0, 0.999), r.velocidad);
+            r.poner(d, p, v);
+        }
+    }
+
+    /// Timbre de llamada entrante y tono de espera al llamar.
+    fn atender_tono(&mut self, ctx: &egui::Context) {
+        let sonando = {
+            let e = self.estado.lock().unwrap();
+            e.llamada.as_ref().and_then(|l| match l.fase.as_str() {
+                "Llamada entrante" if e.datos.chats.get(&l.jid).is_some_and(|c| c.sin_llamadas) => None,
+                "Llamada entrante" => Some(true),
+                "Sonando…" => Some(false),
+                _ => None,
+            })
+        };
+        let sonando = sonando.filter(|entrante| !entrante || crate::notificaciones::llamadas_activadas(ajustes::ajustes_locales(ctx).llamadas_silencio_hasta));
+        if self.tono.as_ref().map(|t| t.0) != sonando {
+            if let Some((_, j)) = self.tono.take() {
+                j.stop();
+            }
+            if let Some(entrante) = sonando {
+                if let Some(d) = self.salida() {
+                    self.tono = Some((entrante, rodio::Player::connect_new(d.mixer())));
+                }
+            }
+        }
+        if let Some((entrante, j)) = &self.tono {
+            if j.empty() {
+                j.append(sonido::tono(*entrante));
+            }
+            ctx.request_repaint_after(Duration::from_millis(400));
         }
     }
 
@@ -824,7 +951,7 @@ impl App {
     pub fn estado_audio(&self, id: &str) -> (bool, f32, f32) {
         match &self.reproductor {
             Some(r) if r.id == id => {
-                let pos = r.jugador.get_pos().as_secs_f32();
+                let pos = r.posicion();
                 (!r.jugador.is_paused(), (pos / r.duracion.max(0.1)).clamp(0.0, 1.0), pos)
             }
             _ => (false, 0.0, 0.0),
@@ -836,18 +963,130 @@ impl App {
 // Bucle principal y riel lateral
 // ---------------------------------------------------------------------------
 
+impl App {
+    /// Trae la ventana al frente (desde la bandeja, una notificación u otra instancia).
+    pub fn mostrar_ventana(&mut self, ctx: &egui::Context) {
+        self.oculta = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    /// Esconde la ventana: la app sigue recibiendo mensajes desde la bandeja.
+    pub fn ocultar_ventana(&mut self, ctx: &egui::Context) {
+        self.oculta = true;
+        self.estado.lock().unwrap().enfocada = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    pub fn salir(&mut self, ctx: &egui::Context) {
+        self.saliendo = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    /// Marca un chat como leído sin abrirlo (botón de la notificación).
+    pub fn marcar_leido(&mut self, id: &str) {
+        let mensajes: Vec<(String, String)> = {
+            let mut e = self.estado.lock().unwrap();
+            let Some(c) = e.datos.chats.get_mut(id) else { return };
+            let v = c.mensajes.iter().rev().filter(|m| !m.de_mi).take(c.no_leidos.clamp(1, 50) as usize).map(|m| (m.id.clone(), m.autor_jid.clone())).collect();
+            c.no_leidos = 0;
+            e.sucio = true;
+            v
+        };
+        self.leidos_enviados.extend(mensajes.iter().map(|m| m.0.clone()));
+        self.enviar(Comando::MarcarLeido { chat: id.to_string(), mensajes });
+        self.enviar(Comando::AccionChat { chat: id.to_string(), accion: crate::conexion::AccionChat::MarcarLeido(true) });
+        crate::escritorio::cerrar(id);
+    }
+}
+
+/// Pruebas: `WHATSAPP_CUADROS=1` escribe cada segundo cuántos cuadros se dibujaron, cuánto tardó la
+/// interfaz en cada uno (sin contar la GPU) y quién pidió redibujar.
+struct Medidor {
+    inicio: Instant,
+    ctx: egui::Context,
+}
+
+impl Medidor {
+    fn empezar(ctx: &egui::Context) -> Option<Self> {
+        static ACTIVO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        ACTIVO.get_or_init(|| std::env::var_os("WHATSAPP_CUADROS").is_some()).then(|| Medidor { inicio: Instant::now(), ctx: ctx.clone() })
+    }
+}
+
+impl Drop for Medidor {
+    fn drop(&mut self) {
+        type Cuenta = (Option<Instant>, Vec<f32>, HashMap<String, u32>);
+        static CUENTA: std::sync::Mutex<Option<Cuenta>> = std::sync::Mutex::new(None);
+        let mut g = CUENTA.lock().unwrap_or_else(|e| e.into_inner());
+        let c = g.get_or_insert_with(Default::default);
+        c.1.push(self.inicio.elapsed().as_secs_f32() * 1000.0);
+        for x in self.ctx.repaint_causes() {
+            *c.2.entry(format!("{x}")).or_default() += 1;
+        }
+        if c.0.get_or_insert_with(Instant::now).elapsed().as_secs_f32() >= 1.0 {
+            c.1.sort_by(f32::total_cmp);
+            let (n, peor) = (c.1.len(), c.1.last().copied().unwrap_or(0.0));
+            let mut v: Vec<_> = c.2.iter().collect();
+            v.sort_by_key(|x| std::cmp::Reverse(*x.1));
+            eprintln!("CUADROS {n}/s · mediana {:.2} ms · peor {peor:.2} ms · {:?}", c.1[n / 2], v.iter().take(4).collect::<Vec<_>>());
+            *g = None;
+        }
+    }
+}
+
 impl eframe::App for App {
+    /// Lo que tiene que funcionar también con la ventana oculta: notificaciones, bandeja y cierre.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.arrancar_oculta && self.cuadro == 0 {
+            // `--oculto`: solo tiene sentido si hay bandeja desde la que volver.
+            if crate::escritorio::bandeja_activa() {
+                self.arrancar_oculta = false;
+                self.ocultar_ventana(ctx);
+            } else if self.ultimo_uso.elapsed() > Duration::from_secs(4) {
+                self.arrancar_oculta = false;
+                self.mostrar_ventana(ctx);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+        crate::notificaciones::atender(self, ctx);
+        self.atender_tono(ctx);
+        let sin_leer = self.datos_riel().0;
+        if self.sin_leer != Some(sin_leer) {
+            self.sin_leer = Some(sin_leer);
+            crate::escritorio::poner_sin_leer(sin_leer);
+            let t = if sin_leer > 0 { format!("({sin_leer}) WhatsApp") } else { "WhatsApp".to_string() };
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(t));
+        }
+        // Cerrar la ventana = seguir en la bandeja (si hay bandeja y así está en Ajustes > General).
+        if ctx.input(|i| i.viewport().close_requested()) && !self.saliendo && crate::escritorio::bandeja_activa() && ajustes::ajustes_locales(ctx).cerrar_a_bandeja {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.ocultar_ventana(ctx);
+            ajustes::avisar_bandeja(ctx);
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let _medida = Medidor::empezar(ui.ctx());
         self.cuadro += 1;
         if tema::version() != self.tema_version {
             self.tema_version = tema::version();
             aplicar_visuales(ui.ctx());
         }
         let ctx = ui.ctx().clone();
+        capas::empezar(&ctx);
+        fuentes::atender(&ctx);
 
         let (listas, animadas) = {
             let mut e = self.estado.lock().unwrap();
-            (std::mem::take(&mut e.imagenes_listas), std::mem::take(&mut e.animaciones_listas))
+            if e.imagenes_listas.is_empty() && e.animaciones_listas.is_empty() {
+                Default::default()
+            } else {
+                (std::mem::take(&mut e.imagenes_listas), std::mem::take(&mut e.animaciones_listas))
+            }
         };
         for (clave, img) in listas {
             self.subir(&ctx, clave, img);
@@ -858,7 +1097,13 @@ impl eframe::App for App {
         self.ctx_anim = Some(ctx.clone());
         self.limpiar_texturas();
         self.atender_audio(&ctx);
-        crate::notificaciones::atender(self, &ctx);
+        self.atender_foco(&ctx);
+        if self.estado.lock().unwrap().bloqueada {
+            chats::pantalla_bloqueo(self, &ctx);
+            return;
+        }
+        atajos::atender(self, &ctx);
+        self.apuntado = None;
 
         let (fase, hay_chats) = {
             let e = self.estado.lock().unwrap();
@@ -914,24 +1159,63 @@ impl eframe::App for App {
         secciones::visor_estado(self, &ctx);
         llamada::ventana(self, &ctx);
         dialogo_estado_media(self, &ctx);
-        archivos::selector(self, &ctx);
         adjuntar::dibujar(self, &ctx);
+        grupos::dibujar(self, &ctx);
+        listas::dibujar(self, &ctx);
         encuesta::ventana_votos(self, &ctx);
         self.dibujar_aviso(&ctx);
     }
 }
 
 impl App {
+    /// Anota si la ventana tiene el foco (para contar no leídos) y bloquea la app si lleva mucho sin usarse.
+    fn atender_foco(&mut self, ctx: &egui::Context) {
+        let (enfocada, usada) = ctx.input(|i| (i.viewport().focused.unwrap_or(true), !i.events.is_empty()));
+        if usada {
+            self.ultimo_uso = Instant::now();
+        }
+        let mut e = self.estado.lock().unwrap();
+        if e.enfocada != enfocada {
+            e.enfocada = enfocada;
+        }
+        let minutos = e.datos.bloqueo_minutos;
+        if minutos > 0 && e.datos.bloqueo_app.is_some() && !e.bloqueada {
+            let falta = Duration::from_secs(minutos as u64 * 60).saturating_sub(self.ultimo_uso.elapsed());
+            if falta.is_zero() {
+                e.bloqueada = true;
+            } else {
+                ctx.request_repaint_after(falta);
+            }
+        }
+    }
+
+    /// Lo que muestra el riel (contadores e indicadores), recalculado solo cuando algo cambia.
+    fn datos_riel(&mut self) -> (usize, bool, bool, String) {
+        let cambios = self.estado.cambios();
+        // Los estados caducan a las 24 h: se revisa cada minuto aunque no cambie nada.
+        let minuto = chrono::Utc::now().timestamp() / 60;
+        if let Some((c, m, d)) = &self.cache_riel {
+            if *c == cambios && *m == minuto {
+                return d.clone();
+            }
+        }
+        let e = self.estado.lock().unwrap();
+        let limite = chrono::Utc::now().timestamp() - 24 * 3600;
+        let d = (
+            e.datos.chats.values().filter(|c| c.no_leidos > 0 && !c.archivado && !c.bloqueado && !c.id.ends_with("@newsletter") && c.id != "status@broadcast").count(),
+            e.datos.chats.get("status@broadcast").is_some_and(|c| c.mensajes.iter().any(|m| m.ts >= limite && !m.autor_jid.is_empty() && !m.de_mi && !e.datos.estados_silenciados.contains(&m.autor_jid))),
+            e.datos.chats.values().any(|c| c.no_leidos > 0 && c.id.ends_with("@newsletter")),
+            e.datos.yo.clone(),
+        );
+        drop(e);
+        self.cache_riel = Some((cambios, minuto, d.clone()));
+        d
+    }
+
     fn riel(&mut self, ui: &mut Ui) {
         let r = ui.max_rect();
         let x = r.center().x;
-        let (no_leidos, hay_estados, canales_sin_leer, yo) = {
-            let e = self.estado.lock().unwrap();
-            let nl = e.chats_ordenados().iter().filter(|c| c.no_leidos > 0 && !c.archivado).count();
-            let he = !e.estados().is_empty();
-            let cn = e.canales().iter().any(|c| c.no_leidos > 0);
-            (nl, he, cn, e.datos.yo.clone())
-        };
+        let (no_leidos, hay_estados, canales_sin_leer, yo) = self.datos_riel();
         type Dib = fn(&egui::Painter, Pos2, f32, Color32);
         let arriba: [(Seccion, Dib, &str); 5] = [
             (Seccion::Chats, iconos::chats, "Chats"),
@@ -976,7 +1260,7 @@ impl App {
         ui.painter().hline(
             (x - 18.0)..=(x + 18.0),
             r.top() + 30.0 + 4.0 * 44.5 + 33.0,
-            Stroke::new(1.0, Color32::from_rgb(0x34, 0x36, 0x36)),
+            Stroke::new(1.0, BORDE()),
         );
 
         // Meta AI: abre su chat (13135550002).
@@ -1063,7 +1347,7 @@ impl App {
             .show(ctx, |ui| {
                 egui::Frame::new().fill(Color32::from_rgb(0x3b, 0x3d, 0x3d)).corner_radius(8).inner_margin(egui::Margin::symmetric(18, 12)).show(ui, |ui| {
                     ui.set_max_width(pantalla.width() * 0.6);
-                    ui.label(egui::RichText::new(a).color(TEXTO()).font(fuente(14.0)));
+                    ui.label(egui::RichText::new(a).color(Color32::WHITE).font(fuente(14.0)));
                 });
             });
     }
@@ -1120,7 +1404,7 @@ pub fn dialogo_estado_media(app: &mut App, ctx: &egui::Context) {
                     if ui.add(egui::Button::new(egui::RichText::new("Publicar").color(SOBRE_ACENTO())).fill(VERDE()).corner_radius(18)).clicked() {
                         enviar = true;
                     }
-                    if ui.button("Cancelar").clicked() {
+                    if adjuntar::boton_plano(ui, "Cancelar").clicked() {
                         cerrar = true;
                     }
                 });
@@ -1130,7 +1414,7 @@ pub fn dialogo_estado_media(app: &mut App, ctx: &egui::Context) {
         app.enviar(Comando::EstadoMedia { ruta, texto: texto.trim().to_string() });
         cerrar = true;
     }
-    if cerrar || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if capas::esc(ctx, capas::DIALOGO) || cerrar {
         *ESTADO_PENDIENTE.lock().unwrap() = None;
         ctx.data_mut(|d| d.remove::<String>(id));
     } else {
@@ -1158,7 +1442,6 @@ impl App {
     /// `abajo`: el menú cuelga hacia abajo desde `ancla` (si no, sube). `boton`: el botón que lo abre
     /// (pulsarlo no cuenta como "clic fuera").
     pub(crate) fn menu_cuentas(&mut self, ctx: &egui::Context, ancla: Pos2, abajo: bool, boton: Rect) {
-        let id_menu = egui::Id::new("menu_cuentas");
         let cuentas = estado::listar_cuentas();
         let activa = estado::cuenta_activa();
         let alto = 70.0 + cuentas.len() as f32 * 62.0;
@@ -1242,7 +1525,7 @@ impl App {
                 });
         });
         let en_boton = ctx.input(|i| i.pointer.interact_pos().is_some_and(|p| boton.contains(p)));
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || (ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer() && !en_boton) {
+        if capas::esc(ctx, capas::DIALOGO) || (ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer() && !en_boton) {
             cerrar = true;
         }
         if let Some(id) = borrar {
@@ -1253,11 +1536,9 @@ impl App {
         }
         if let Some(id) = cambiar {
             // Guarda los chats de esta cuenta antes de reiniciar.
-            {
-                let mut e = self.estado.lock().unwrap();
-                e.sucio = true;
-                e.guardar_si_hace_falta();
-            }
+            crate::envios::terminar_de_preparar();
+            self.estado.lock().unwrap().sucio = true;
+            estado::guardar(&self.estado);
             estado::cambiar_a_cuenta(id);
         }
         if cerrar {

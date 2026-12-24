@@ -5,11 +5,14 @@
 //!
 //! Escaneas el QR una vez; la sesión queda en `~/.local/share/whatsapp-rust-nativo`.
 
+mod almacen;
+mod compartido;
 mod conexion;
 mod estado;
 mod ui;
 mod media;
 mod ipc;
+mod listas;
 mod llamadas;
 mod sistema;
 mod videollamada;
@@ -17,6 +20,17 @@ mod adjuntos;
 mod notificaciones;
 mod grabadora;
 mod encuestas;
+mod eventos;
+mod demo;
+#[cfg(target_os = "linux")]
+mod dbus;
+mod descargas;
+mod envios;
+mod escritorio;
+mod instancia;
+mod sonido;
+mod formato;
+mod grupos;
 
 fn icono() -> egui::IconData {
     // Icono de la app (assets/whatsapp.png, el mismo del banner), incluido en el ejecutable.
@@ -43,12 +57,34 @@ fn main() -> eframe::Result {
     }
     registro.format_timestamp_secs().init();
 
+    if !demo::activo() {
+        match instancia::reclamar() {
+            instancia::Turno::Mio => {}
+            instancia::Turno::Ocupado => {
+                eprintln!("WhatsApp ya está abierto: se muestra esa ventana.");
+                return Ok(());
+            }
+            instancia::Turno::VersionVieja => {
+                let texto = "Sigue abierta la versión anterior de WhatsApp Rust. Ciérrala y vuelve a abrir la app para usar la nueva.";
+                eprintln!("{texto}");
+                notificaciones::simple_y_esperar("Cierra WhatsApp para actualizarlo", texto);
+                return Ok(());
+            }
+        }
+    }
+    escritorio::iniciar();
+    let oculto = std::env::args().any(|a| a == "--oculto");
+
     estado::limpiar_cuentas();
     let estado = estado::Estado::cargar();
     estado::registrar_global(&estado);
-    let tx = conexion::iniciar(estado.clone());
+    estado::iniciar_guardado(estado.clone());
+    // Modo demo: chats inventados, sin red, sin sesión y sin control externo.
+    let tx = if demo::activo() { demo::iniciar(estado.clone()) } else { conexion::iniciar(estado.clone()) };
     // Control local para el servidor MCP (mcp/whatsapp_mcp.py).
-    ipc::iniciar(estado.clone(), tx.clone());
+    if !demo::activo() {
+        ipc::iniciar(estado.clone(), tx.clone());
+    }
     // Para pruebas: WHATSAPP_PRUEBA_VIDEO=1 abre la ventana de videollamada en espejo (mi cámara
     // se codifica y se decodifica como si fuera el video del otro). No llama a nadie.
     if std::env::var_os("WHATSAPP_PRUEBA_VIDEO").is_some() {
@@ -98,6 +134,7 @@ fn main() -> eframe::Result {
             .with_app_id("whatsapp-rust")
             .with_inner_size(tamano)
             .with_min_inner_size([640.0, 420.0])
+            .with_visible(!oculto)
             .with_icon(icono()),
         ..Default::default()
     };
@@ -108,7 +145,9 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             estado::registrar_ctx(cc.egui_ctx.clone());
             ui::aplicar_estilo(&cc.egui_ctx);
-            Ok(Box::new(ui::App::new(estado, tx)))
+            let mut app = ui::App::new(estado, tx);
+            app.arrancar_oculta = oculto;
+            Ok(Box::new(app))
         }),
     )
 }

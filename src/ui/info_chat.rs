@@ -24,18 +24,12 @@ use super::{
     hora_lista, iconos, negrita, pintar_linea, tamano,
 };
 use crate::conexion::{AccionChat, Comando};
-use crate::estado::{Estado, Fase, InfoGrupo, Media, Mensaje, TipoMedia};
+use crate::estado::{EstiloGuardado, Estado, Fase, InfoGrupo, Media, Mensaje, TipoMedia};
 
 /// Firma común de los iconos vectoriales.
 type Icono = fn(&Painter, Pos2, f32, Color32);
 
 const ALTO_CAB: f32 = 64.0;
-/// Franja que separa las secciones de los paneles de info.
-const BANDA: Color32 = Color32::from_rgb(0x0e, 0x0f, 0x0f);
-/// Borde de botones con contorno.
-const BORDE: Color32 = Color32::from_rgb(0x3b, 0x3d, 0x3d);
-/// Relleno de miniaturas mientras cargan.
-const RELLENO: Color32 = Color32::from_rgb(0x2a, 0x2c, 0x2c);
 
 const MESES: [&str; 12] = [
     "ENERO", "FEBRERO", "MARZO", "ABRIL", "MAYO", "JUNIO", "JULIO", "AGOSTO", "SEPTIEMBRE", "OCTUBRE", "NOVIEMBRE",
@@ -224,22 +218,34 @@ const ORDEN_BURBUJAS: [&str; 20] = [
     "Marrón medio",
 ];
 
-fn id_estilo(chat: &str) -> Id {
-    Id::new(("estilo_chat", chat))
-}
-
 /// Estilo elegido para un chat (o el predeterminado).
-pub fn estilo_de(ctx: &egui::Context, chat: &str) -> EstiloChat {
-    ctx.data(|d| d.get_temp::<EstiloChat>(id_estilo(chat))).unwrap_or_default()
+pub fn estilo_de(app: &App, chat: &str) -> EstiloChat {
+    let e = app.estado.lock().unwrap();
+    e.datos.chats.get(chat).and_then(|c| c.estilo).map(EstiloChat::from).unwrap_or_default()
 }
 
-fn guardar_estilo(ctx: &egui::Context, chat: &str, e: EstiloChat) {
-    ctx.data_mut(|d| d.insert_temp(id_estilo(chat), e));
+/// Guarda el estilo del chat (`None` = volver al del tema).
+fn guardar_estilo(app: &App, chat: &str, estilo: Option<EstiloChat>) {
+    let mut e = app.estado.lock().unwrap();
+    e.chat_mut(chat).estilo = estilo.map(EstiloGuardado::from);
+}
+
+impl From<EstiloGuardado> for EstiloChat {
+    fn from(g: EstiloGuardado) -> Self {
+        let c = |v: [u8; 4]| Color32::from_rgba_premultiplied(v[0], v[1], v[2], v[3]);
+        EstiloChat { fondo: c(g.fondo), burbuja: c(g.burbuja), dibujos: g.dibujos, indice: g.indice }
+    }
+}
+
+impl From<EstiloChat> for EstiloGuardado {
+    fn from(e: EstiloChat) -> Self {
+        EstiloGuardado { fondo: e.fondo.to_array(), burbuja: e.burbuja.to_array(), dibujos: e.dibujos, indice: e.indice }
+    }
 }
 
 /// Duración elegida de los mensajes temporales (segundos; 0 = desactivados).
-pub fn temporal_de(ctx: &egui::Context, chat: &str) -> u32 {
-    ctx.data(|d| d.get_temp::<u32>(Id::new(("mensajes_temporales", chat)))).unwrap_or(0)
+pub fn temporal_de(app: &App, chat: &str) -> u32 {
+    app.estado.lock().unwrap().datos.chats.get(chat).map(|c| c.temporal).unwrap_or(0)
 }
 
 pub fn texto_temporal(segundos: u32) -> &'static str {
@@ -387,18 +393,18 @@ pub fn panel(app: &mut App, ui: &mut Ui, r: Rect, chat: &str, nombre: &str, mens
                 let v = ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
                 ctx.data_mut(|d| d.insert_temp(id, !v));
             }
-            PanelDer::Estilo => guardar_estilo(&ctx, chat, EstiloChat::default()),
+            PanelDer::Estilo => guardar_estilo(app, chat, None),
             PanelDer::EstiloBurbuja => {
-                let mut e = estilo_de(&ctx, chat);
+                let mut e = estilo_de(app, chat);
                 e.burbuja = BURBUJA_MIA();
                 e.indice = if e.fondo == FONDO() { Some(0) } else { None };
-                guardar_estilo(&ctx, chat, e);
+                guardar_estilo(app, chat, Some(e));
             }
             PanelDer::EstiloFondo => {
-                let mut e = estilo_de(&ctx, chat);
+                let mut e = estilo_de(app, chat);
                 e.fondo = FONDO();
                 e.indice = if e.burbuja == BURBUJA_MIA() { Some(0) } else { None };
-                guardar_estilo(&ctx, chat, e);
+                guardar_estilo(app, chat, Some(e));
             }
             PanelDer::InfoContacto => entrar_panel(&ctx, chat, PanelDer::EditarContacto),
             PanelDer::EditarContacto => avisar(app, "Eliminar contactos no está disponible en este cliente"),
@@ -422,9 +428,9 @@ pub fn panel(app: &mut App, ui: &mut Ui, r: Rect, chat: &str, nombre: &str, mens
             match &actual {
                 PanelDer::Buscar => buscar(app, ui, chat, nombre, mensajes),
                 PanelDer::Temporales => temporales(app, ui, chat),
-                PanelDer::Estilo => estilo(ui, chat),
-                PanelDer::EstiloBurbuja => estilo_burbuja(ui, chat),
-                PanelDer::EstiloFondo => estilo_fondo(ui, chat),
+                PanelDer::Estilo => estilo(app, ui, chat),
+                PanelDer::EstiloBurbuja => estilo_burbuja(app, ui, chat),
+                PanelDer::EstiloFondo => estilo_fondo(app, ui, chat),
                 PanelDer::InfoContacto => info_contacto(app, ui, chat, nombre, mensajes),
                 PanelDer::EditarContacto => editar_contacto(app, ui, chat, nombre),
                 PanelDer::Archivos => archivos(app, ui, mensajes),
@@ -434,7 +440,7 @@ pub fn panel(app: &mut App, ui: &mut Ui, r: Rect, chat: &str, nombre: &str, mens
                 PanelDer::Cifrado => cifrado(app, ui, nombre),
                 PanelDer::InfoGrupo => info_grupo(app, ui, chat, nombre, mensajes),
                 PanelDer::Permisos => permisos(app, ui, chat),
-                PanelDer::InfoMensaje(id) => info_mensaje(ui, chat, mensajes, id),
+                PanelDer::InfoMensaje(id) => info_mensaje(app, ui, chat, mensajes, id),
             }
             ui.add_space(30.0);
         });
@@ -487,7 +493,7 @@ fn cabecera(ui: &mut Ui, r: Rect, titulo: &str, atras: bool, extra: Option<(Icon
 
 fn banda(ui: &mut Ui) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0), Sense::hover());
-    ui.painter().rect_filled(r, 0.0, BANDA);
+    ui.painter().rect_filled(r, 0.0, super::BANDA());
 }
 
 fn titulo_seccion(ui: &mut Ui, texto: &str) {
@@ -576,7 +582,7 @@ fn fila_ext(
 /// Interruptor verde (encendido) / gris (apagado).
 fn interruptor(p: &Painter, c: Pos2, activo: bool, habilitado: bool) {
     let r = Rect::from_center_size(c, vec2(38.0, 22.0));
-    let mut pista = if activo { VERDE() } else { Color32::from_rgb(0x3b, 0x3d, 0x3d) };
+    let mut pista = if activo { VERDE() } else { super::BORDE() };
     let mut boton = if activo { FONDO() } else { Color32::from_gray(0xa0) };
     if !habilitado {
         pista = pista.gamma_multiply(0.45);
@@ -676,7 +682,7 @@ fn botones_redondos(ui: &mut Ui, items: &[(Icono, &str)]) -> Option<usize> {
         if resp.hovered() {
             p.rect_filled(rb, 12.0, HOVER());
         }
-        p.rect_stroke(rb, 12.0, Stroke::new(1.0, BORDE), StrokeKind::Inside);
+        p.rect_stroke(rb, 12.0, Stroke::new(1.0, super::BORDE()), StrokeKind::Inside);
         ico(p, pos2(rb.center().x, rb.top() + 28.0), 24.0, VERDE());
         p.text(pos2(rb.center().x, rb.bottom() - 18.0), Align2::CENTER_CENTER, *texto, fuente(14.0), TEXTO());
         if resp.clicked() {
@@ -699,7 +705,7 @@ fn boton_pildora(ui: &mut Ui, texto: &str, relleno: bool) -> Response {
         if resp.hovered() {
             p.rect_filled(r, 20.0, HOVER());
         }
-        p.rect_stroke(r, 20.0, Stroke::new(1.0, BORDE), StrokeKind::Inside);
+        p.rect_stroke(r, 20.0, Stroke::new(1.0, super::BORDE()), StrokeKind::Inside);
     }
     p.galley(r.center() - g.size() / 2.0, g, color_txt);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -782,7 +788,7 @@ fn celda_media(app: &mut App, ui: &mut Ui, rc: Rect, m: &Mensaje, md: &Media) {
             egui::Image::new((t.id(), rc.size())).uv(uv_cuadrado(&t)).corner_radius(6).paint_at(ui, rc);
         }
         None => {
-            ui.painter().rect_filled(rc, 6.0, RELLENO);
+            ui.painter().rect_filled(rc, 6.0, super::RELLENO());
             iconos::foto(ui.painter(), rc.center(), 28.0, GRIS_ICONO());
         }
     }
@@ -814,11 +820,12 @@ fn es_enlace(m: &Mensaje) -> bool {
 
 /// Acciones finales comunes de los paneles de info.
 fn accion_favoritos_lista_exportar_vaciar(app: &mut App, ui: &mut Ui, chat: &str) {
-    if fila(ui, Some(ico_corazon), "Añadir a Favoritos", None, TEXTO(), None).clicked() {
-        avisar(app, "Favoritos todavía no está disponible en este cliente");
+    let favorito = super::chats::favoritos(app).contains(chat);
+    if fila(ui, Some(ico_corazon), if favorito { "Quitar de Favoritos" } else { "Añadir a Favoritos" }, None, TEXTO(), None).clicked() {
+        super::chats::poner_favorito(app, chat, !favorito);
     }
     if fila(ui, Some(ico_lista), "Añadir a la lista", None, TEXTO(), None).clicked() {
-        avisar(app, "Las listas todavía no están disponibles en este cliente");
+        super::listas::elegir(chat);
     }
     if fila(ui, Some(iconos::descarga), "Exportar chat", None, TEXTO(), None).clicked() {
         exportar_chat(app, chat);
@@ -832,7 +839,7 @@ fn accion_favoritos_lista_exportar_vaciar(app: &mut App, ui: &mut Ui, chat: &str
 // 3.3 Buscar mensajes
 // ---------------------------------------------------------------------------
 
-fn buscar(app: &mut App, ui: &mut Ui, chat: &str, nombre: &str, mensajes: &[Mensaje]) {
+fn buscar(app: &mut App, ui: &mut Ui, _chat: &str, nombre: &str, mensajes: &[Mensaje]) {
     let ctx = ui.ctx().clone();
     ui.add_space(8.0);
     let ancho = ui.available_width();
@@ -886,7 +893,7 @@ fn buscar(app: &mut App, ui: &mut Ui, chat: &str, nombre: &str, mensajes: &[Mens
         banda(ui);
     }
 
-    let q = app.buscar_en_chat.clone().unwrap_or_default().trim().to_lowercase();
+    let q = super::sin_tildes(&app.buscar_en_chat.clone().unwrap_or_default().trim());
     if q.is_empty() {
         ui.add_space(40.0);
         centrado(ui, &format!("Buscar mensajes con {nombre}"), fuente(14.0), GRIS());
@@ -897,11 +904,11 @@ fn buscar(app: &mut App, ui: &mut Ui, chat: &str, nombre: &str, mensajes: &[Mens
         .rev()
         .filter(|m| {
             !m.eliminado
-                && (m.texto.to_lowercase().contains(&q)
-                    || m.resumen().to_lowercase().contains(&q)
+                && (super::sin_tildes(&m.texto).contains(&q)
+                    || super::sin_tildes(&m.resumen()).contains(&q)
                     // Documentos por su nombre de archivo (como WhatsApp Web).
-                    || m.media.as_ref().is_some_and(|md| md.nombre.to_lowercase().contains(&q))
-                    || m.enlace.as_ref().is_some_and(|e| e.titulo.to_lowercase().contains(&q)))
+                    || m.media.as_ref().is_some_and(|md| super::sin_tildes(&md.nombre).contains(&q))
+                    || m.enlace.as_ref().is_some_and(|e| super::sin_tildes(&e.titulo).contains(&q)))
         })
         .collect();
     if resultados.is_empty() {
@@ -933,7 +940,6 @@ fn buscar(app: &mut App, ui: &mut Ui, chat: &str, nombre: &str, mensajes: &[Mens
 // ---------------------------------------------------------------------------
 
 fn temporales(app: &mut App, ui: &mut Ui, chat: &str) {
-    let ctx = ui.ctx().clone();
     ui.add_space(16.0);
     ilustracion(ui, iconos::reloj);
     centrado(ui, "Activa los mensajes temporales en este chat", fuente(17.0), TEXTO());
@@ -947,10 +953,10 @@ fn temporales(app: &mut App, ui: &mut Ui, chat: &str) {
         false,
     );
     ui.add_space(12.0);
-    let actual = temporal_de(&ctx, chat);
+    let actual = temporal_de(app, chat);
     for (seg, texto) in DURACIONES {
         if fila_radio(ui, texto, actual == seg) && actual != seg {
-            ctx.data_mut(|d| d.insert_temp(Id::new(("mensajes_temporales", chat)), seg));
+            app.estado.lock().unwrap().chat_mut(chat).temporal = seg;
             app.enviar(Comando::MensajesTemporales { chat: chat.to_string(), segundos: seg });
         }
     }
@@ -986,9 +992,9 @@ fn tarjeta_estilo(ui: &mut Ui, r: Rect, fondo: Color32, burbuja: Color32, selecc
     resp.clicked()
 }
 
-fn estilo(ui: &mut Ui, chat: &str) {
+fn estilo(app: &App, ui: &mut Ui, chat: &str) {
     let ctx = ui.ctx().clone();
-    let mut est = estilo_de(&ctx, chat);
+    let mut est = estilo_de(app, chat);
     let antes = est;
     let ancho = ui.available_width();
 
@@ -1011,7 +1017,7 @@ fn estilo(ui: &mut Ui, chat: &str) {
     if vb.hovered() {
         ui.painter().rect_filled(rb, 16.0, HOVER());
     }
-    ui.painter().rect_stroke(rb, 16.0, Stroke::new(1.0, BORDE), StrokeKind::Inside);
+    ui.painter().rect_stroke(rb, 16.0, Stroke::new(1.0, super::BORDE()), StrokeKind::Inside);
     ui.painter().text(rb.center(), Align2::CENTER_CENTER, if todos { "Ver menos" } else { "Ver todos" }, fuente(13.5), VERDE());
     if vb.clicked() {
         todos = !todos;
@@ -1054,18 +1060,17 @@ fn estilo(ui: &mut Ui, chat: &str) {
     let rf = fila(ui, None, "Fondo", None, TEXTO(), None);
     let mini = Rect::from_center_size(pos2(rf.rect.right() - 40.0, rf.rect.center().y), vec2(28.0, 36.0));
     ui.painter().rect_filled(mini, 4.0, est.fondo);
-    ui.painter().rect_stroke(mini, 4.0, Stroke::new(1.0, BORDE), StrokeKind::Inside);
+    ui.painter().rect_stroke(mini, 4.0, Stroke::new(1.0, super::BORDE()), StrokeKind::Inside);
     if rf.clicked() {
         entrar_panel(&ctx, chat, PanelDer::EstiloFondo);
     }
     if est != antes {
-        guardar_estilo(&ctx, chat, est);
+        guardar_estilo(app, chat, Some(est));
     }
 }
 
-fn estilo_burbuja(ui: &mut Ui, chat: &str) {
-    let ctx = ui.ctx().clone();
-    let mut est = estilo_de(&ctx, chat);
+fn estilo_burbuja(app: &App, ui: &mut Ui, chat: &str) {
+    let mut est = estilo_de(app, chat);
     let antes = est;
     let ancho = ui.available_width();
     ui.add_space(16.0);
@@ -1098,13 +1103,12 @@ fn estilo_burbuja(ui: &mut Ui, chat: &str) {
         }
     }
     if est != antes {
-        guardar_estilo(&ctx, chat, est);
+        guardar_estilo(app, chat, Some(est));
     }
 }
 
-fn estilo_fondo(ui: &mut Ui, chat: &str) {
-    let ctx = ui.ctx().clone();
-    let mut est = estilo_de(&ctx, chat);
+fn estilo_fondo(app: &App, ui: &mut Ui, chat: &str) {
+    let mut est = estilo_de(app, chat);
     let antes = est;
     let ancho = ui.available_width();
     // "✎ Color sólido".
@@ -1128,7 +1132,7 @@ fn estilo_fondo(ui: &mut Ui, chat: &str) {
         }
     }
     if est != antes {
-        guardar_estilo(&ctx, chat, est);
+        guardar_estilo(app, chat, Some(est));
     }
 }
 
@@ -1266,7 +1270,7 @@ fn filas_archivos_y_ajustes(app: &mut App, ui: &mut Ui, chat: &str, mensajes: &[
             entrar_panel(&ctx, chat, PanelDer::Cifrado);
         }
     }
-    let temp = texto_temporal(temporal_de(&ctx, chat));
+    let temp = texto_temporal(temporal_de(app, chat));
     if fila(ui, Some(iconos::reloj), "Mensajes temporales", Some(temp), TEXTO(), None).clicked() {
         entrar_panel(&ctx, chat, PanelDer::Temporales);
     }
@@ -1487,17 +1491,16 @@ fn destacados(app: &mut App, ui: &mut Ui, chat: &str, mensajes: &[Mensaje]) {
 
 fn notificaciones(app: &mut App, ui: &mut Ui, chat: &str) {
     let ctx = ui.ctx().clone();
-    let silenciado = app.estado.lock().unwrap().datos.chats.get(chat).is_some_and(|c| c.silenciado);
+    let (silenciado, hasta, llamadas) = app.estado.lock().unwrap().datos.chats.get(chat).map(|c| (c.silenciado, c.silencio_hasta, c.sin_llamadas)).unwrap_or_default();
     titulo_seccion(ui, "Mensajes");
-    if fila_interruptor(ui, "Silenciar notificaciones", None, silenciado, true).clicked() {
-        accion_chat(app, chat, AccionChat::Silenciar(!silenciado));
+    let sub = silenciado.then(|| super::chats::texto_silencio(hasta));
+    if fila_interruptor(ui, "Silenciar notificaciones", sub.as_deref(), silenciado, true).clicked() {
+        accion_chat(app, chat, AccionChat::Silenciar(if silenciado { 0 } else { -1 }));
     }
     banda(ui);
     titulo_seccion(ui, "Llamadas");
-    let id_ll = Id::new(("silenciar_llamadas", chat));
-    let llamadas = ctx.data(|d| d.get_temp::<bool>(id_ll)).unwrap_or(false);
-    if fila_interruptor(ui, "Silenciar llamadas", None, llamadas, true).clicked() {
-        ctx.data_mut(|d| d.insert_temp(id_ll, !llamadas));
+    if fila_interruptor(ui, "Silenciar llamadas", Some("No suenan ni avisan en este equipo."), llamadas, true).clicked() {
+        app.estado.lock().unwrap().chat_mut(chat).sin_llamadas = !llamadas;
     }
     banda(ui);
     titulo_seccion(ui, "Tono de llamada");
@@ -1663,11 +1666,11 @@ fn editar_contacto(app: &mut App, ui: &mut Ui, chat: &str, nombre: &str) {
     let p = ui.painter();
     p.text(pos2(r.left() + 30.0, r.top() + 12.0), Align2::LEFT_CENTER, "País", fuente(13.0), GRIS());
     p.text(pos2(r.left() + 30.0, r.top() + 38.0), Align2::LEFT_CENTER, pais, fuente(15.5), TEXTO());
-    p.hline((r.left() + 30.0)..=(r.left() + 110.0), r.bottom() - 6.0, Stroke::new(1.0, BORDE));
+    p.hline((r.left() + 30.0)..=(r.left() + 110.0), r.bottom() - 6.0, Stroke::new(1.0, super::BORDE()));
     p.text(pos2(r.left() + 130.0, r.top() + 12.0), Align2::LEFT_CENTER, "Teléfono", fuente(13.0), GRIS());
     let solo_num = numero.split_once(' ').map(|(_, resto)| resto.to_string()).unwrap_or(numero.clone());
     p.text(pos2(r.left() + 130.0, r.top() + 38.0), Align2::LEFT_CENTER, solo_num, fuente(15.5), TEXTO());
-    p.hline((r.left() + 130.0)..=(r.right() - 70.0), r.bottom() - 6.0, Stroke::new(1.0, BORDE));
+    p.hline((r.left() + 130.0)..=(r.right() - 70.0), r.bottom() - 6.0, Stroke::new(1.0, super::BORDE()));
     iconos::check(p, pos2(r.right() - 86.0, r.top() + 38.0), 18.0, VERDE());
     let quitar = boton_icono(ui, pos2(r.right() - 46.0, r.top() + 38.0), 14.0, "quitar_numero", |p, c, col| {
         p.circle_stroke(c, 9.0, Stroke::new(1.5, col));
@@ -1712,7 +1715,7 @@ fn campo(ui: &mut Ui, etiqueta: &str, valor: &mut String, id: Id) {
             .text_color(TEXTO())
             .desired_width(rc.width()),
     );
-    let (grosor, color) = if resp.has_focus() { (2.0, VERDE()) } else { (1.0, BORDE) };
+    let (grosor, color) = if resp.has_focus() { (2.0, VERDE()) } else { (1.0, super::BORDE()) };
     ui.painter().hline(rc.x_range(), rc.bottom(), Stroke::new(grosor, color));
 }
 
@@ -1793,7 +1796,8 @@ fn info_grupo(app: &mut App, ui: &mut Ui, chat: &str, nombre: &str, mensajes: &[
             };
             let fecha = fecha_local(g.creado).map(|t| t.format("%-d/%-m/%Y").to_string()).unwrap_or_default();
             let quien = if quien.is_empty() { String::new() } else { format!(" {quien}") };
-            format!("Grupo creado{quien}, el {fecha} a la(s) {}.", hora_corta(g.creado))
+            // "p.m." ya trae su punto final.
+            format!("Grupo creado{quien}, el {fecha} a la(s) {}.", hora_corta(g.creado).trim_end_matches('.'))
         });
         (g, miembros, pie)
     };
@@ -1811,7 +1815,7 @@ fn info_grupo(app: &mut App, ui: &mut Ui, chat: &str, nombre: &str, mensajes: &[
     let lapiz = boton_icono(ui, pos2(fin + 22.0, ra.center().y), 15.0, "editar_asunto", |p, c, col| iconos::lapiz(p, c, 18.0, col))
         .on_hover_text("Editar asunto del grupo");
     if lapiz.clicked() {
-        avisar(app, "Editar el asunto del grupo no está disponible en este cliente");
+        super::grupos::editar_texto(chat, true, &asunto);
     }
     // "Grupo · N miembros".
     if g.is_some() {
@@ -1841,7 +1845,7 @@ fn info_grupo(app: &mut App, ui: &mut Ui, chat: &str, nombre: &str, mensajes: &[
     if let Some(k) = botones_redondos(ui, &botones) {
         match botones[k].1 {
             "Llamar" | "Video" => avisar(app, "Las llamadas de grupo todavía no están disponibles en este cliente"),
-            "Añadir" => avisar(app, "Añadir miembros todavía no está disponible en este cliente"),
+            "Añadir" => super::grupos::anadir_miembros(chat),
             _ => abrir_busqueda(app, &ctx, chat),
         }
     }
@@ -1854,17 +1858,33 @@ fn info_grupo(app: &mut App, ui: &mut Ui, chat: &str, nombre: &str, mensajes: &[
         let r = fila_ext(ui, Some((iconos::lapiz as Icono, VERDE())), "Añadir descripción del grupo", None, VERDE(), None)
             .on_hover_text("Editar descripción del grupo");
         if r.clicked() {
-            avisar(app, "Editar la descripción del grupo no está disponible en este cliente");
+            super::grupos::editar_texto(chat, false, "");
         }
     } else {
         ui.add_space(14.0);
         parrafo(ui, &desc, fuente(15.0), TEXTO());
-        ui.add_space(14.0);
+        if fila(ui, Some(iconos::lapiz), "Editar descripción", None, VERDE(), None).clicked() {
+            super::grupos::editar_texto(chat, false, &desc);
+        }
+        ui.add_space(6.0);
     }
     banda(ui);
 
     filas_archivos_y_ajustes(app, ui, chat, mensajes, true);
     banda(ui);
+    if fila(ui, Some(iconos::foto), "Cambiar la foto del grupo", None, TEXTO(), None).clicked() {
+        let (tx, grupo) = (app.tx.clone(), chat.to_string());
+        std::thread::spawn(move || {
+            let filtros: &[crate::sistema::Filtro] = &[("Imágenes", &["jpg", "jpeg", "png", "webp"])];
+            match crate::sistema::elegir_archivo("Elige la foto del grupo", filtros, dirs::picture_dir().as_deref()) {
+                Ok(Some(ruta)) => {
+                    let _ = tx.send(Comando::Grupo { jid: grupo, cambio: crate::grupos::Cambio::Foto(ruta) });
+                }
+                Ok(None) => {}
+                Err(e) => crate::estado::avisar_global(e),
+            }
+        });
+    }
     if fila(ui, Some(iconos::comunidades), "Añadir grupo a una comunidad", Some("Reúne a los miembros en grupos por temas."), TEXTO(), None)
         .clicked()
     {
@@ -1880,7 +1900,10 @@ fn info_grupo(app: &mut App, ui: &mut Ui, chat: &str, nombre: &str, mensajes: &[
     )
     .clicked()
     {
-        avisar(app, "Crear grupos todavía no está disponible en este cliente");
+        // Mismo asistente que "Nuevo grupo", con los miembros ya elegidos.
+        let v: Vec<String> = miembros.iter().filter(|m| !m.soy_yo).map(|m| m.jid.clone()).collect();
+        super::chats::guardar(&ctx, "grupo-miembros", v);
+        super::chats::abrir_vista(&ctx, super::chats::Vista::NuevoGrupo);
     }
     banda(ui);
 
@@ -1891,32 +1914,18 @@ fn info_grupo(app: &mut App, ui: &mut Ui, chat: &str, nombre: &str, mensajes: &[
     }
     let r = fila_ext(ui, Some((iconos::agregar_contacto as Icono, VERDE())), "Añadir miembro", None, TEXTO(), None);
     if r.clicked() {
-        avisar(app, "Añadir miembros todavía no está disponible en este cliente");
+        super::grupos::anadir_miembros(chat);
     }
     let r = fila_ext(ui, Some((iconos::enlace as Icono, VERDE())), "Enlace de invitación al grupo", None, TEXTO(), None);
     if r.clicked() {
-        avisar(app, "Los enlaces de invitación todavía no están disponibles en este cliente");
-    }
-    let r = fila_ext(ui, Some((iconos::correo as Icono, VERDE())), "Invitar al grupo por correo electrónico", None, TEXTO(), None);
-    // Insignia "Nuevo".
-    let gn = ui.painter().layout_no_wrap("Nuevo".into(), fuente(11.5), CHIP_SEL_TEXTO());
-    let rn = Rect::from_min_size(pos2(r.rect.right() - 24.0 - gn.size().x - 14.0, r.rect.center().y - 10.0), vec2(gn.size().x + 14.0, 20.0));
-    ui.painter().rect_filled(rn, 10.0, CHIP_SEL());
-    ui.painter().galley(rn.center() - gn.size() / 2.0, gn, CHIP_SEL_TEXTO());
-    if r.clicked() {
-        avisar(app, "Invitar por correo todavía no está disponible en este cliente");
+        super::grupos::enlace(app, chat);
     }
     for m in &miembros {
         let insignia = if m.admin { Some("Admin. del grupo") } else { None };
         let resp = fila_avatar(app, ui, &m.jid, &m.nombre, &m.sub, insignia);
-        if m.soy_yo {
-            let _ = resp.on_hover_text("Añadir etiqueta de miembro");
-        } else if resp.clicked() {
-            app.abrir_chat(&m.jid);
+        if !m.soy_yo && (resp.clicked() || resp.secondary_clicked()) {
+            super::grupos::miembro(app, chat, &m.jid, &m.nombre);
         }
-    }
-    if fila(ui, None, "Ver cambios en los miembros", None, VERDE(), None).clicked() {
-        avisar(app, "El historial de miembros no está disponible en este cliente");
     }
     banda(ui);
 
@@ -1936,31 +1945,39 @@ fn info_grupo(app: &mut App, ui: &mut Ui, chat: &str, nombre: &str, mensajes: &[
 
 fn permisos(app: &mut App, ui: &mut Ui, chat: &str) {
     let ctx = ui.ctx().clone();
-    let (g, admins) = {
+    use crate::grupos::{Cambio, Permiso};
+    let (g, admins, soy_admin) = {
         let e = app.estado.lock().unwrap();
         let g = e.info_grupos.get(chat).cloned().unwrap_or_default();
         let admins: Vec<Miembro> = miembros_de(&e, &g).into_iter().filter(|m| m.admin).collect();
-        (g, admins)
+        let soy_admin = g.participantes.iter().any(|(j, a)| *a && mismo_usuario(j, &e.datos.yo));
+        (g, admins, soy_admin)
     };
-    let aviso_permisos = "Cambiar los permisos del grupo no está disponible en este cliente";
+    let cambiar = |app: &mut App, p: Permiso| {
+        if soy_admin {
+            app.enviar(Comando::Grupo { jid: chat.into(), cambio: Cambio::Permiso(p, !g.permiso(p)) });
+        } else {
+            avisar(app, "Solo los administradores del grupo pueden cambiar esto");
+        }
+    };
     titulo_seccion(ui, "Los miembros pueden hacer lo siguiente:");
-    let opciones: [(&str, Option<&str>, bool); 5] = [
+    let opciones: [(&str, Option<&str>, Permiso); 5] = [
         (
             "Editar ajustes del grupo",
             Some(
                 "Se incluye el nombre, el ícono, la descripción, la duración de los mensajes temporales y la función \
                  para fijar mensajes y conservarlos o dejar de hacerlo.",
             ),
-            !g.solo_admins_editan,
+            Permiso::Editar,
         ),
-        ("Enviar nuevos mensajes", None, !g.solo_admins_envian),
-        ("Añadir a otros miembros", None, true),
-        ("Enlace de invitación", None, false),
-        ("Enviar historial de mensajes", Some("Se pueden enviar mensajes anteriores a los miembros nuevos."), true),
+        ("Enviar nuevos mensajes", None, Permiso::Enviar),
+        ("Añadir a otros miembros", None, Permiso::Anadir),
+        ("Enlace de invitación", None, Permiso::Enlace),
+        ("Enviar historial de mensajes", Some("Se pueden enviar mensajes anteriores a los miembros nuevos."), Permiso::Historial),
     ];
-    for (titulo, sub, activo) in opciones {
-        if fila_interruptor(ui, titulo, sub, activo, true).clicked() {
-            avisar(app, aviso_permisos);
+    for (titulo, sub, permiso) in opciones {
+        if fila_interruptor(ui, titulo, sub, g.permiso(permiso), true).clicked() {
+            cambiar(app, permiso);
         }
     }
     banda(ui);
@@ -1972,12 +1989,12 @@ fn permisos(app: &mut App, ui: &mut Ui, chat: &str) {
             "Cuando se activa esta opción, quienes administran el grupo deben aprobar a cualquier persona que quiera \
              unirse. Más información",
         ),
-        false,
+        g.permiso(Permiso::Aprobar),
         true,
     )
     .clicked()
     {
-        avisar(app, aviso_permisos);
+        cambiar(app, Permiso::Aprobar);
     }
     banda(ui);
     titulo_seccion(ui, "Administradores del grupo");
@@ -2000,8 +2017,7 @@ fn permisos(app: &mut App, ui: &mut Ui, chat: &str) {
 // Info. del mensaje
 // ---------------------------------------------------------------------------
 
-fn info_mensaje(ui: &mut Ui, chat: &str, mensajes: &[Mensaje], id: &str) {
-    let ctx = ui.ctx().clone();
+fn info_mensaje(app: &App, ui: &mut Ui, chat: &str, mensajes: &[Mensaje], id: &str) {
     let Some(m) = mensajes.iter().find(|m| m.id == id) else {
         ui.add_space(40.0);
         centrado(ui, "Este mensaje ya no está disponible", fuente(14.0), GRIS());
@@ -2018,7 +2034,7 @@ fn info_mensaje(ui: &mut Ui, chat: &str, mensajes: &[Mensaje], id: &str) {
     ui.add_space(20.0);
     let (r, _) = ui.allocate_exact_size(vec2(ancho, bh + 10.0), Sense::hover());
     let b = Rect::from_min_size(pos2(r.right() - 30.0 - bw, r.top()), vec2(bw, bh));
-    let burbuja = estilo_de(&ctx, chat).burbuja;
+    let burbuja = estilo_de(app, chat).burbuja;
     ui.painter().rect_filled(b, 8.0, burbuja);
     ui.painter().galley(b.min + vec2(10.0, 7.0), g, TEXTO());
     ui.painter().galley(pos2(b.right() - 8.0 - hora.size().x, b.bottom() - 4.0 - hora.size().y), hora, HORA_BURBUJA());

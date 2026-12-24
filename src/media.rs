@@ -2,11 +2,11 @@
 //! Descarga + descifrado con whatsapp-rust, decodificación 100% Rust
 //! (`image` para JPEG/PNG/WebP, `opus-pure` para notas de voz).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use whatsapp_rust::download::{DownloadLimits, MediaType};
-use whatsapp_rust::UploadOptions;
+use whatsapp_rust::download::{DownloadLimits, Downloadable, MediaType};
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::{ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
 
@@ -57,21 +57,15 @@ pub fn extraer_enlace(id: &str, msg: &wa::Message) -> Option<estado::Enlace> {
         alto: x.thumbnail_height.unwrap_or(0),
         hq: match (&x.thumbnail_direct_path, &x.media_key, &x.thumbnail_sha256, &x.thumbnail_enc_sha256) {
             (Some(dp), Some(mk), Some(sha), Some(enc)) => Some(Media {
-                tipo: TipoMedia::Imagen,
                 direct_path: dp.clone(),
                 media_key: hex(mk),
                 file_enc_sha256: hex(enc),
                 file_sha256: hex(sha),
-                file_length: 0,
                 mimetype: "image/jpeg".into(),
                 ancho: x.thumbnail_width.unwrap_or(0),
                 alto: x.thumbnail_height.unwrap_or(0),
-                segundos: 0,
-                nombre: String::new(),
-                miniatura: false,
-                animado: false,
-                sonido: None,
                 miniatura_enlace: true,
+                ..Media::vacia(TipoMedia::Imagen)
             }),
             _ => None,
         },
@@ -87,21 +81,13 @@ pub fn extraer(id: &str, msg: &wa::Message) -> Option<(String, Option<Media>)> {
     macro_rules! base {
         ($x:expr, $tipo:expr) => {
             Media {
-                tipo: $tipo,
                 direct_path: $x.direct_path.clone().unwrap_or_default(),
                 media_key: opt_hex(&$x.media_key),
                 file_enc_sha256: opt_hex(&$x.file_enc_sha256),
                 file_sha256: opt_hex(&$x.file_sha256),
                 file_length: $x.file_length.unwrap_or(0),
                 mimetype: $x.mimetype.clone().unwrap_or_default(),
-                ancho: 0,
-                alto: 0,
-                segundos: 0,
-                nombre: String::new(),
-                miniatura: false,
-                animado: false,
-                sonido: None,
-                miniatura_enlace: false,
+                ..Media::vacia($tipo)
             }
         };
     }
@@ -135,6 +121,7 @@ pub fn extraer(id: &str, msg: &wa::Message) -> Option<(String, Option<Media>)> {
         let tipo = if x.ptt.unwrap_or(false) { TipoMedia::NotaVoz } else { TipoMedia::Audio };
         let mut me = base!(x, tipo);
         me.segundos = x.seconds.unwrap_or(0);
+        me.ondas = x.waveform.clone().unwrap_or_default();
         return Some((String::new(), Some(me)));
     }
     if let Some(x) = m.video_message.as_option() {
@@ -155,11 +142,18 @@ pub fn extraer(id: &str, msg: &wa::Message) -> Option<(String, Option<Media>)> {
         me.miniatura = guardar_miniatura(id, &x.jpeg_thumbnail);
         return Some((x.caption.clone().unwrap_or_default(), Some(me)));
     }
-    if m.location_message.as_option().is_some() {
-        return Some(("📍 Ubicación".into(), None));
+    if let Some(l) = m.location_message.as_option() {
+        return Some((texto_ubicacion("📍", l.name.as_deref(), l.address.as_deref(), l.degrees_latitude, l.degrees_longitude), None));
+    }
+    if let Some(l) = m.live_location_message.as_option() {
+        return Some((texto_ubicacion("📍 Ubicación en tiempo real", l.caption.as_deref(), None, l.degrees_latitude, l.degrees_longitude), None));
     }
     if let Some(c) = m.contact_message.as_option() {
-        return Some((format!("👤 {}", c.display_name.clone().unwrap_or_else(|| "Contacto".into())), None));
+        return Some((texto_contacto(c.display_name.as_deref(), c.vcard.as_deref()), None));
+    }
+    if let Some(l) = m.contacts_array_message.as_option() {
+        let v: Vec<String> = l.contacts.iter().map(|c| texto_contacto(c.display_name.as_deref(), c.vcard.as_deref())).collect();
+        return (!v.is_empty()).then(|| (v.join("\n"), None));
     }
     // Encuestas (todas las versiones): el texto es solo el resumen "📊 pregunta" (lista de
     // chats, búsqueda, citas); la burbuja se dibuja con `Mensaje.encuesta` (ui/encuesta.rs).
@@ -179,13 +173,33 @@ pub fn extraer(id: &str, msg: &wa::Message) -> Option<(String, Option<Media>)> {
     None
 }
 
-/// Texto con que se muestra una encuesta en el chat.
-pub fn texto_encuesta(pregunta: &str, opciones: &[String], multiple: bool) -> String {
-    let mut t = format!("📊 Encuesta: {pregunta}");
-    for o in opciones {
-        t.push_str(&format!("\n   ○ {o}"));
+/// Ubicación como texto: nombre, dirección y un enlace al mapa (que se puede pulsar).
+fn texto_ubicacion(icono: &str, nombre: Option<&str>, direccion: Option<&str>, lat: Option<f64>, lon: Option<f64>) -> String {
+    let limpio = |t: Option<&str>| t.map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+    let mut v = vec![format!("{icono} {}", limpio(nombre).unwrap_or_else(|| if icono == "📍" { "Ubicación".into() } else { String::new() })).trim().to_string()];
+    v.extend(limpio(direccion));
+    if let (Some(la), Some(lo)) = (lat, lon) {
+        v.push(format!("https://www.google.com/maps?q={la:.6},{lo:.6}"));
     }
-    t.push_str(if multiple { "\n(se pueden elegir varias)" } else { "\n(elige una)" });
+    v.join("\n")
+}
+
+/// Contacto compartido como texto: nombre y teléfonos (al pulsarlos se abre su chat).
+fn texto_contacto(nombre: Option<&str>, vcard: Option<&str>) -> String {
+    let mut t = format!("👤 {}", nombre.map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Contacto"));
+    for linea in vcard.unwrap_or("").lines() {
+        let Some((clave, valor)) = linea.split_once(':') else { continue };
+        if !clave.to_ascii_uppercase().contains("TEL") {
+            continue;
+        }
+        // "waid=573001234567" es el número de WhatsApp; si no está, vale lo escrito.
+        let waid = clave.split(';').find_map(|p| p.strip_prefix("waid="));
+        let numero: String = waid.unwrap_or(valor).chars().filter(char::is_ascii_digit).collect();
+        if numero.len() >= 7 {
+            let bonito = if waid.is_some() || valor.trim().starts_with('+') { estado::formatear_numero(&numero) } else { valor.trim().to_string() };
+            t.push_str(&format!("\n{bonito}"));
+        }
+    }
     t
 }
 
@@ -219,15 +233,67 @@ fn extension(m: &Media) -> &'static str {
     }
 }
 
+/// Dónde está (o estará) un archivo en la caché. El mismo archivo mandado muchas veces (stickers,
+/// reenviados) se guarda una sola vez, por su huella; los de versiones anteriores siguen por id.
 pub fn ruta_cache(id: &str, m: &Media) -> PathBuf {
-    estado::dir_cache("media").join(format!("{}.{}", estado::seguro(id), extension(m)))
+    let dir = estado::dir_cache("media");
+    let por_id = dir.join(format!("{}.{}", estado::seguro(id), extension(m)));
+    if m.file_sha256.len() != 64 || por_id.exists() {
+        return por_id;
+    }
+    dir.join(format!("{}.{}", estado::seguro(&m.file_sha256), extension(m)))
 }
 
-/// Descarga y descifra (o lee de la caché) el archivo de un mensaje.
-pub async fn obtener(client: &Arc<Client>, id: &str, m: &Media) -> Result<Vec<u8>, String> {
+/// Descargas de fotos a la vez (abrir un chat con muchas no debe llenar la memoria).
+pub static DESCARGAS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// Dónde se va escribiendo un archivo mientras baja. Cada intento usa un nombre distinto: dos descargas
+/// del mismo archivo a la vez no se mezclan.
+pub fn ruta_parte(ruta: &Path) -> PathBuf {
+    static N: AtomicU32 = AtomicU32::new(0);
+    static LIMPIAR: std::sync::Once = std::sync::Once::new();
+    // Lo que quedó a medias si la última vez se cerró la app durante una descarga.
+    LIMPIAR.call_once(|| {
+        for f in ruta.parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten() {
+            if f.path().extension().is_some_and(|e| e == "parte") {
+                let _ = std::fs::remove_file(f.path());
+            }
+        }
+    });
+    let mut n = ruta.file_name().unwrap_or_default().to_os_string();
+    n.push(format!(".{}.parte", N.fetch_add(1, Ordering::Relaxed)));
+    ruta.with_file_name(n)
+}
+
+/// Escribe con `f` en un archivo aparte y le pone su nombre solo si terminó bien: en la caché nunca queda
+/// un archivo incompleto que parezca bueno.
+fn al_terminar<T>(ruta: &Path, parte: &Path, r: Result<T, String>) -> Result<(), String> {
+    let r = r.and_then(|_| std::fs::rename(parte, ruta).map_err(|e| format!("no se pudo guardar el archivo: {e}")));
+    if r.is_err() {
+        let _ = std::fs::remove_file(parte);
+    }
+    r
+}
+
+/// Baja y descifra un archivo directo al disco, por partes: un video puede pesar 2 GB y no tiene por qué
+/// caber en la memoria.
+async fn bajar(client: &Client, que: &dyn Downloadable, ruta: &Path) -> Result<(), String> {
+    let parte = ruta_parte(ruta);
+    let r = match std::fs::File::create(&parte) {
+        Ok(f) => client.download_to_writer(que, f, DownloadLimits::default()).await.map(drop).map_err(|e| cadena_error(&e)),
+        Err(e) => Err(e.to_string()),
+    };
+    al_terminar(ruta, &parte, r)
+}
+
+/// Deja el archivo de un mensaje en la caché (si no estaba ya) y dice dónde.
+async fn a_disco(client: &Arc<Client>, id: &str, m: &Media) -> Result<PathBuf, String> {
     let ruta = ruta_cache(id, m);
-    if let Ok(b) = std::fs::read(&ruta) {
-        return Ok(b);
+    if std::fs::metadata(&ruta).is_ok_and(|x| x.len() > 0) {
+        return Ok(ruta);
+    }
+    if m.no_disponible {
+        return Err("Este archivo ya no está disponible. Pídele a quien lo envió que lo mande otra vez.".into());
     }
     if m.direct_path.is_empty() {
         return Err("El archivo ya no está disponible".into());
@@ -240,36 +306,22 @@ pub async fn obtener(client: &Arc<Client>, id: &str, m: &Media) -> Result<Vec<u8
         } else {
             format!("https://mmg.whatsapp.net{}", m.direct_path)
         };
-        let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let (largo, destino) = (m.file_length, ruta.clone());
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
             let mut r = ureq::get(&url).call().map_err(|e| e.to_string())?;
-            r.body_mut().with_config().limit(64 * 1024 * 1024).read_to_vec().map_err(|e| e.to_string())
+            let bytes = r.body_mut().with_config().limit(64 * 1024 * 1024).read_to_vec().map_err(|e| e.to_string())?;
+            if largo > 0 && bytes.len() as u64 != largo {
+                return Err(format!("descarga incompleta ({} de {largo} bytes)", bytes.len()));
+            }
+            let parte = ruta_parte(&destino);
+            let r = std::fs::write(&parte, &bytes).map_err(|e| e.to_string());
+            al_terminar(&destino, &parte, r)
         })
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| format!("No se pudo descargar: {e}"))?;
-        if m.file_length > 0 && bytes.len() as u64 != m.file_length {
-            return Err(format!("Descarga incompleta ({} de {} bytes)", bytes.len(), m.file_length));
-        }
-        let _ = std::fs::write(&ruta, &bytes);
-        return Ok(bytes);
+        return Ok(ruta);
     }
-    let dp = Some(m.direct_path.clone());
-    let mk = Some(unhex(&m.media_key));
-    let enc = Some(unhex(&m.file_enc_sha256));
-    let sha = Some(unhex(&m.file_sha256));
-    let len = Some(m.file_length);
-    macro_rules! armar {
-        ($t:ty) => {{
-            let mut x = <$t>::default();
-            x.direct_path = dp.clone();
-            x.media_key = mk.clone();
-            x.file_enc_sha256 = enc.clone();
-            x.file_sha256 = sha.clone();
-            x.file_length = len;
-            x
-        }};
-    }
-    let limites = DownloadLimits::default();
     if m.miniatura_enlace {
         let params = whatsapp_rust::download::DownloadParams::encrypted(
             m.direct_path.clone(),
@@ -280,45 +332,65 @@ pub async fn obtener(client: &Arc<Client>, id: &str, m: &Media) -> Result<Vec<u8
             MediaType::LinkThumbnail,
         )
         .map_err(|e| format!("Miniatura no válida: {e}"))?;
-        let bytes = client.download(&params, limites).await.map_err(|e| format!("No se pudo descargar: {}", cadena_error(&e)))?;
-        let _ = std::fs::write(&ruta, &bytes);
-        return Ok(bytes);
+        bajar(client, &params, &ruta).await.map_err(|e| format!("No se pudo descargar: {e}"))?;
+        return Ok(ruta);
     }
-    let res = match m.tipo {
-        TipoMedia::Imagen => client.download(&armar!(wa::message::ImageMessage), limites).await,
-        TipoMedia::Sticker => client.download(&armar!(wa::message::StickerMessage), limites).await,
-        TipoMedia::Audio | TipoMedia::NotaVoz => {
-            client.download(&armar!(wa::message::AudioMessage), limites).await
-        }
-        TipoMedia::Video => client.download(&armar!(wa::message::VideoMessage), limites).await,
-        TipoMedia::Documento => {
-            client.download(&armar!(wa::message::DocumentMessage), limites).await
-        }
-    };
     // Algunos audios llegan cifrados con la clave de otro tipo de medio: si el MAC no cuadra,
     // probamos los demás tipos (el MAC garantiza que solo se acepta el descifrado correcto).
-    let res = match res {
-        Err(e) if matches!(m.tipo, TipoMedia::Audio | TipoMedia::NotaVoz) && cadena_error(&e).contains("MAC") => {
-            let mut otra = Err(e);
-            for intento in 0..3 {
-                let r = match intento {
-                    0 => client.download(&armar!(wa::message::DocumentMessage), limites).await,
-                    1 => client.download(&armar!(wa::message::VideoMessage), limites).await,
-                    _ => client.download(&armar!(wa::message::ImageMessage), limites).await,
-                };
-                if r.is_ok() {
-                    log::info!("Audio {id} descifrado como tipo alternativo {intento}");
-                    otra = r;
-                    break;
+    let tipos: &[TipoMedia] = match m.tipo {
+        TipoMedia::Audio | TipoMedia::NotaVoz => &[TipoMedia::Audio, TipoMedia::Documento, TipoMedia::Video, TipoMedia::Imagen],
+        TipoMedia::Imagen => &[TipoMedia::Imagen],
+        TipoMedia::Sticker => &[TipoMedia::Sticker],
+        TipoMedia::Video => &[TipoMedia::Video],
+        TipoMedia::Documento => &[TipoMedia::Documento],
+    };
+    let mut primero = None;
+    for (i, t) in tipos.iter().enumerate() {
+        match bajar(client, &*descargable(m, *t), &ruta).await {
+            Ok(()) => {
+                if i > 0 {
+                    log::info!("Audio {id} descifrado como {t:?}");
+                }
+                return Ok(ruta);
+            }
+            Err(e) => {
+                let clave_mala = e.contains("MAC");
+                let e = primero.get_or_insert(e);
+                if !clave_mala {
+                    return Err(format!("No se pudo descargar: {e}"));
                 }
             }
-            otra
         }
-        r => r,
-    };
-    let bytes = res.map_err(|e| format!("No se pudo descargar: {}", cadena_error(&e)))?;
-    let _ = std::fs::write(&ruta, &bytes);
-    Ok(bytes)
+    }
+    Err(format!("No se pudo descargar: {}", primero.unwrap_or_default()))
+}
+
+/// Los datos que necesita la librería para bajar el archivo, cifrado con la clave del tipo `t`.
+fn descargable(m: &Media, t: TipoMedia) -> Box<dyn Downloadable> {
+    macro_rules! armar {
+        ($t:ty) => {{
+            let mut x = <$t>::default();
+            x.direct_path = Some(m.direct_path.clone());
+            x.media_key = Some(unhex(&m.media_key));
+            x.file_enc_sha256 = Some(unhex(&m.file_enc_sha256));
+            x.file_sha256 = Some(unhex(&m.file_sha256));
+            x.file_length = Some(m.file_length);
+            Box::new(x)
+        }};
+    }
+    match t {
+        TipoMedia::Imagen => armar!(wa::message::ImageMessage),
+        TipoMedia::Sticker => armar!(wa::message::StickerMessage),
+        TipoMedia::Audio | TipoMedia::NotaVoz => armar!(wa::message::AudioMessage),
+        TipoMedia::Video => armar!(wa::message::VideoMessage),
+        TipoMedia::Documento => armar!(wa::message::DocumentMessage),
+    }
+}
+
+/// El archivo de un mensaje, en memoria (fotos, stickers y audios: lo que hay que decodificar).
+pub async fn obtener(client: &Arc<Client>, estado: &estado::Compartido, id: &str, m: &Media) -> Result<Vec<u8>, String> {
+    let ruta = asegurar(client, estado, id, m).await?;
+    tokio::task::spawn_blocking(move || std::fs::read(ruta)).await.map_err(|e| e.to_string())?.map_err(|e| format!("No se pudo leer el archivo: {e}"))
 }
 
 /// Error con todas sus causas (para el registro).
@@ -333,16 +405,16 @@ fn cadena_error(e: &dyn std::error::Error) -> String {
     t
 }
 
-/// Como `obtener`, pero si el CDN ya borró el archivo (404/410) le pide al teléfono que lo
-/// vuelva a subir (igual que WhatsApp Web) y reintenta con la ruta nueva.
-pub async fn obtener_o_resubir(
+/// Deja el archivo de un mensaje en la caché y dice dónde. Si el CDN ya lo borró (404/410) le pide al
+/// teléfono que lo vuelva a subir (igual que WhatsApp Web) y reintenta con la ruta nueva.
+pub async fn asegurar(
     client: &Arc<Client>,
     estado: &estado::Compartido,
     id: &str,
     m: &Media,
-) -> Result<Vec<u8>, String> {
-    let error = match obtener(client, id, m).await {
-        Ok(b) => return Ok(b),
+) -> Result<PathBuf, String> {
+    let error = match a_disco(client, id, m).await {
+        Ok(r) => return Ok(r),
         Err(e) => e,
     };
     if !(error.contains("404") || error.contains("410") || error.contains("rejected") || error.contains("MAC")) {
@@ -372,6 +444,7 @@ pub async fn obtener_o_resubir(
         Ok(whatsapp_rust::MediaRetryResult::Success { direct_path, .. }) => direct_path,
         Ok(otro) => {
             log::warn!("Resubida {id}: {otro:?}");
+            marcar_no_disponible(estado, &chat, id);
             return Err("El archivo ya no está disponible en el teléfono".into());
         }
         Err(e) => {
@@ -381,18 +454,11 @@ pub async fn obtener_o_resubir(
     };
     log::info!("Resubida {id}: ruta nueva recibida (igual a la vieja: {})", nueva_ruta == m.direct_path);
     // Guardamos la ruta nueva en el mensaje y reintentamos.
-    let mut m2 = m.clone();
-    m2.direct_path = nueva_ruta.clone();
     {
         let mut e = estado.lock().unwrap();
-        for c in e.datos.chats.values_mut() {
-            if let Some(x) = c.mensajes.iter_mut().find(|x| x.id == id) {
-                if let Some(md) = x.media.as_mut() {
-                    md.direct_path = nueva_ruta.clone();
-                }
-            }
+        if let Some(md) = e.mensaje_mut(&chat, id).and_then(|x| x.media.as_mut()) {
+            md.direct_path = nueva_ruta.clone();
         }
-        e.sucio = true;
     }
     // La copia re-subida por el teléfono viene cifrada de nuevo (otro IV): su hash cifrado ya
     // no coincide, así que se descarga en modo "reupload" (valida con la clave y el hash plano).
@@ -418,16 +484,25 @@ pub async fn obtener_o_resubir(
                 continue;
             }
         };
-        match client.download(&params, DownloadLimits::default()).await {
-            Ok(bytes) => {
-                let _ = std::fs::write(ruta_cache(id, m), &bytes);
-                return Ok(bytes);
-            }
-            Err(e) => ultimo = cadena_error(&e),
+        let ruta = ruta_cache(id, m);
+        match bajar(client, &params, &ruta).await {
+            Ok(()) => return Ok(ruta),
+            Err(e) => ultimo = e,
         }
     }
     log::warn!("Resubida {id}: tampoco se pudo descargar la copia nueva: {ultimo}");
-    obtener(client, id, &m2).await
+    if ultimo.contains("MAC") {
+        // La clave guardada no abre ni el archivo original ni la copia nueva: no tiene arreglo.
+        // Se apunta para no volver a bajarlo entero (varias veces) cada vez que se abra el chat.
+        marcar_no_disponible(estado, &chat, id);
+    }
+    Err("Este archivo ya no está disponible. Pídele a quien lo envió que lo mande otra vez.".into())
+}
+
+fn marcar_no_disponible(estado: &estado::Compartido, chat: &str, id: &str) {
+    if let Some(md) = estado.lock().unwrap().mensaje_mut(chat, id).and_then(|x| x.media.as_mut()) {
+        md.no_disponible = true;
+    }
 }
 
 /// ¿El mensaje (o alguno de sus envoltorios) es un "sticker con audio"?
@@ -483,43 +558,108 @@ pub fn decodificar_animacion(bytes: &[u8], max: u32) -> Option<Vec<(egui::ColorI
     Some(salida)
 }
 
-/// Miniatura JPEG (≤ 100 px) y duración en segundos de una foto o video del disco.
-pub fn miniatura_y_duracion(ruta: &std::path::Path, es_video: bool) -> (Vec<u8>, u32) {
-    let mut segundos = 0;
-    let fuente: Option<image::DynamicImage> = if es_video {
-        // Primer cuadro con GStreamer y duración con gst-discoverer.
-        let tmp = std::env::temp_dir().join(format!("wa-estado-{}.png", std::process::id()));
-        let _ = crate::sistema::programa("gst-launch-1.0")
-            .args(["-q", "filesrc"])
-            .arg(format!("location={}", ruta.display()))
-            .args(["!", "decodebin", "!", "videoconvert", "!", "videoscale", "!", "video/x-raw,width=320,height=180", "!", "pngenc", "snapshot=true", "!", "filesink"])
-            .arg(format!("location={}", tmp.display()))
-            .status();
-        if let Ok(o) = crate::sistema::programa("gst-discoverer-1.0").arg(ruta).output() {
-            let t = String::from_utf8_lossy(&o.stdout);
-            if let Some(d) = t.lines().find_map(|l| l.trim().strip_prefix("Duration: ")) {
-                let p: Vec<f64> = d.split(':').filter_map(|x| x.parse().ok()).collect();
-                if p.len() == 3 {
-                    segundos = (p[0] * 3600.0 + p[1] * 60.0 + p[2]).round() as u32;
-                }
-            }
+/// Lo que hay que saber de un video para enviarlo.
+#[derive(Debug, Default)]
+pub struct Video {
+    /// JPEG de 100 px como mucho.
+    pub miniatura: Vec<u8>,
+    /// Tamaño con el que se ve (ya girado).
+    pub ancho: u32,
+    pub alto: u32,
+    pub segundos: u32,
+}
+
+/// Duración en segundos de un audio o video del disco (0 si no se puede saber).
+pub fn duracion(ruta: &Path) -> u32 {
+    // En inglés: la salida se lee como texto.
+    let Ok(o) = crate::sistema::programa("gst-discoverer-1.0").env("LC_ALL", "C.UTF-8").arg(ruta).output() else { return 0 };
+    let t = String::from_utf8_lossy(&o.stdout);
+    let p: Vec<f64> = t.lines().find_map(|l| l.trim().strip_prefix("Duration: ")).into_iter().flat_map(|d| d.split(':')).filter_map(|x| x.parse().ok()).collect();
+    if let [h, m, s] = p[..] { (h * 3600.0 + m * 60.0 + s).round() as u32 } else { 0 }
+}
+
+pub fn examinar_video(ruta: &Path) -> Video {
+    let mut v = Video { segundos: duracion(ruta), ..Default::default() };
+    let tmp = ruta_parte(&estado::dir_cache("media").join("cuadro"));
+    // Los videos de teléfono suelen venir "acostados" con una marca de giro: `videoflip` los endereza. Si
+    // no está ese complemento de GStreamer, mejor un cuadro torcido que ninguno.
+    for girar in [true, false] {
+        let mut c = crate::sistema::programa("gst-launch-1.0");
+        c.args(["-q", "filesrc"]).arg(format!("location={}", ruta.display())).args(["!", "decodebin", "!", "videoconvert", "!"]);
+        if girar {
+            c.args(["videoflip", "method=automatic", "!", "videoconvert", "!"]);
         }
-        let img = image::open(&tmp).ok();
-        let _ = std::fs::remove_file(&tmp);
-        img
-    } else {
-        image::open(ruta).ok()
-    };
-    let mut jpg = Vec::new();
-    if let Some(img) = fuente {
-        let _ = img.thumbnail(100, 100).to_rgb8().write_to(&mut std::io::Cursor::new(&mut jpg), image::ImageFormat::Jpeg);
+        c.args(["pngenc", "snapshot=true", "compression-level=1", "!", "filesink"]).arg(format!("location={}", tmp.display()));
+        let _ = c.status();
+        let cuadro = std::fs::read(&tmp).ok().and_then(|b| image::load_from_memory(&b).ok());
+        if let Some(img) = cuadro {
+            (v.ancho, v.alto) = (img.width(), img.height());
+            let _ = img.thumbnail(100, 100).to_rgb8().write_to(&mut std::io::Cursor::new(&mut v.miniatura), image::ImageFormat::Jpeg);
+            break;
+        }
     }
-    (jpg, segundos)
+    let _ = std::fs::remove_file(&tmp);
+    v
+}
+
+/// Decodifica una imagen y la gira según sus metadatos (las fotos de teléfono vienen "acostadas").
+fn abrir_derecha(bytes: &[u8]) -> Option<image::DynamicImage> {
+    use image::ImageDecoder;
+    let mut dec = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
+    let giro = dec.orientation().ok();
+    let mut img = image::DynamicImage::from_decoder(dec).ok()?;
+    if let Some(g) = giro {
+        img.apply_orientation(g);
+    }
+    Some(img)
+}
+
+/// Foto de perfil (mía o de un grupo): cuadrada de 640×640 en JPEG, como la usa WhatsApp.
+pub fn foto_de_perfil(ruta: &std::path::Path) -> Result<Vec<u8>, String> {
+    let datos = std::fs::read(ruta).map_err(|e| format!("no se pudo leer la imagen ({e})"))?;
+    let img = abrir_derecha(&datos).ok_or("la imagen no es válida")?.resize_to_fill(640, 640, image::imageops::FilterType::Triangle);
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 88).encode_image(&img.to_rgb8()).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// Foto lista para enviar.
+pub struct Foto {
+    pub jpeg: Vec<u8>,
+    pub miniatura: Vec<u8>,
+    pub ancho: u32,
+    pub alto: u32,
+}
+
+/// Subir en "Calidad HD" (Ajustes > Almacenamiento). Lo pone la interfaz.
+pub static SUBIDA_HD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Prepara una foto como WhatsApp: derecha, en JPEG, con el tamaño de la calidad elegida y SIN los
+/// metadatos del original (dónde y con qué teléfono se tomó).
+pub fn foto_para_enviar(bytes: &[u8]) -> Option<Foto> {
+    let hd = SUBIDA_HD.load(std::sync::atomic::Ordering::Relaxed);
+    let (max, calidad) = if hd { (4096, 92) } else { (1600, 82) };
+    let img = abrir_derecha(bytes)?;
+    let img = if img.width() > max || img.height() > max { img.resize(max, max, image::imageops::FilterType::Triangle) } else { img };
+    // El JPEG no tiene transparencia: se pone sobre blanco (si no, saldría negro).
+    let rgb = if img.color().has_alpha() {
+        let capa = img.to_rgba8();
+        let mut fondo = image::RgbaImage::from_pixel(capa.width(), capa.height(), image::Rgba([255, 255, 255, 255]));
+        image::imageops::overlay(&mut fondo, &capa, 0, 0);
+        image::DynamicImage::ImageRgba8(fondo).to_rgb8()
+    } else {
+        img.to_rgb8()
+    };
+    let (ancho, alto) = rgb.dimensions();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, calidad).encode_image(&rgb).ok()?;
+    let miniatura = miniatura_jpeg(&image::DynamicImage::ImageRgb8(rgb))?;
+    Some(Foto { jpeg, miniatura, ancho, alto })
 }
 
 /// Decodifica una imagen y la reduce para que su lado mayor sea `max`.
 pub fn decodificar_imagen(bytes: &[u8], max: u32) -> Option<egui::ColorImage> {
-    let img = image::load_from_memory(bytes).ok()?;
+    let img = abrir_derecha(bytes)?;
     let img = if img.width() > max || img.height() > max { img.thumbnail(max, max) } else { img };
     let rgba = img.to_rgba8();
     Some(egui::ColorImage::from_rgba_unmultiplied(
@@ -575,7 +715,7 @@ pub async fn bajar_avatar(client: &Arc<Client>, jid_txt: &str) -> Result<bool, S
     Ok(true)
 }
 
-fn tipo_mime(ruta: &std::path::Path) -> &'static str {
+pub fn tipo_mime(ruta: &std::path::Path) -> &'static str {
     match ruta.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()).as_deref() {
         Some("jpg") | Some("jpeg") => "image/jpeg",
         Some("png") => "image/png",
@@ -604,93 +744,6 @@ fn miniatura_jpeg(img: &image::DynamicImage) -> Option<Vec<u8>> {
     Some(out.into_inner())
 }
 
-/// Sube un archivo y lo envía como foto o documento. Devuelve (id, media) para mostrarlo.
-pub async fn enviar_archivo(
-    client: &Arc<Client>,
-    chat: &str,
-    ruta: &std::path::Path,
-    como_documento: bool,
-    texto: &str,
-) -> Result<(String, Media), String> {
-    let jid: Jid = chat.parse().map_err(|_| "chat inválido".to_string())?;
-    let bytes = std::fs::read(ruta).map_err(|e| format!("No se pudo leer el archivo: {e}"))?;
-    let mime = tipo_mime(ruta);
-    let nombre = ruta.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "archivo".into());
-    let es_imagen = !como_documento && mime.starts_with("image/") && mime != "image/gif";
-    let decodificada = if es_imagen {
-        let b = bytes.clone();
-        tokio::task::spawn_blocking(move || image::load_from_memory(&b).ok()).await.ok().flatten()
-    } else {
-        None
-    };
-    let es_imagen = es_imagen && decodificada.is_some();
-    let tipo_subida = if es_imagen { MediaType::Image } else { MediaType::Document };
-    let subida = client
-        .upload(bytes.clone(), tipo_subida, UploadOptions::default())
-        .await
-        .map_err(|e| format!("No se pudo subir: {e}"))?;
-
-    let mut mensaje = wa::Message::default();
-    let mut media = Media {
-        tipo: if es_imagen { TipoMedia::Imagen } else { TipoMedia::Documento },
-        direct_path: subida.direct_path.clone(),
-        media_key: hex(&subida.media_key),
-        file_enc_sha256: hex(&subida.file_enc_sha256),
-        file_sha256: hex(&subida.file_sha256),
-        file_length: subida.file_length,
-        mimetype: mime.to_string(),
-        ancho: 0,
-        alto: 0,
-        segundos: 0,
-        nombre: nombre.clone(),
-        miniatura: false,
-        animado: false,
-        sonido: None,
-        miniatura_enlace: false,
-    };
-    let caption = (!texto.is_empty()).then(|| texto.to_string());
-    if let (true, Some(img)) = (es_imagen, decodificada.as_ref()) {
-        let mut x = wa::message::ImageMessage::default();
-        x.url = Some(subida.url.clone());
-        x.direct_path = Some(subida.direct_path.clone());
-        x.media_key = Some(subida.media_key.to_vec());
-        x.file_enc_sha256 = Some(subida.file_enc_sha256.to_vec());
-        x.file_sha256 = Some(subida.file_sha256.to_vec());
-        x.file_length = Some(subida.file_length);
-        x.media_key_timestamp = Some(subida.media_key_timestamp);
-        x.mimetype = Some(mime.to_string());
-        x.width = Some(img.width());
-        x.height = Some(img.height());
-        x.jpeg_thumbnail = miniatura_jpeg(img);
-        x.caption = caption;
-        media.ancho = img.width();
-        media.alto = img.height();
-        mensaje.image_message = MessageField::some(x);
-    } else {
-        let mut x = wa::message::DocumentMessage::default();
-        x.url = Some(subida.url.clone());
-        x.direct_path = Some(subida.direct_path.clone());
-        x.media_key = Some(subida.media_key.to_vec());
-        x.file_enc_sha256 = Some(subida.file_enc_sha256.to_vec());
-        x.file_sha256 = Some(subida.file_sha256.to_vec());
-        x.file_length = Some(subida.file_length);
-        x.media_key_timestamp = Some(subida.media_key_timestamp);
-        x.mimetype = Some(mime.to_string());
-        x.file_name = Some(nombre.clone());
-        x.title = Some(nombre.clone());
-        x.caption = caption;
-        mensaje.document_message = MessageField::some(x);
-    }
-    let r = client.send_message(jid, mensaje).await.map_err(|e| format!("No se pudo enviar: {e}"))?;
-    let id = r.message_id.to_string();
-    // Guardamos el original en caché para no volver a descargarlo.
-    let _ = std::fs::write(ruta_cache(&id, &media), &bytes);
-    if let Some(img) = decodificada.as_ref().and_then(miniatura_jpeg) {
-        media.miniatura = std::fs::write(estado::ruta_miniatura(&id), img).is_ok();
-    }
-    Ok((id, media))
-}
-
 /// Baja una foto (de canal) desde su ruta del CDN y la guarda como avatar.
 pub async fn bajar_url(ruta: &str, jid: &str) -> Result<bool, String> {
     let url = if ruta.starts_with("http") { ruta.to_string() } else { format!("https://mmg.whatsapp.net{ruta}") };
@@ -702,4 +755,56 @@ pub async fn bajar_url(ruta: &str, jid: &str) -> Result<bool, String> {
     .map_err(|e| e.to_string())??;
     std::fs::write(estado::ruta_avatar(jid), bytes).map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn una_descarga_cortada_no_deja_un_archivo_a_medias() {
+        let dir = std::env::temp_dir().join(format!("wa-media-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ruta = dir.join("foto.jpg");
+        let (a, b) = (ruta_parte(&ruta), ruta_parte(&ruta));
+        assert_ne!(a, b, "dos descargas a la vez no escriben en el mismo sitio");
+        std::fs::write(&a, b"media fo").unwrap();
+        assert!(al_terminar::<()>(&ruta, &a, Err("se cortó".into())).is_err());
+        assert!(!a.exists() && !ruta.exists());
+        std::fs::write(&b, b"foto entera").unwrap();
+        al_terminar(&ruta, &b, Ok(())).unwrap();
+        assert_eq!(std::fs::read(&ruta).unwrap(), b"foto entera");
+        assert!(!b.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn la_foto_sale_sin_metadatos_y_con_el_tamano_justo() {
+        let img = image::RgbImage::from_fn(3000, 1500, |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 90]));
+        let mut jpg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 90).encode_image(&img).unwrap();
+        // Bloque EXIF con orientación 6 (girar 90°) y un texto que haría de "ubicación".
+        let mut tiff = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0".to_vec();
+        tiff.extend(b"GPS-SECRETO");
+        let mut app1 = b"Exif\0\0".to_vec();
+        app1.extend(&tiff);
+        let mut con_exif = jpg[..2].to_vec();
+        con_exif.extend([0xff, 0xe1]);
+        con_exif.extend(((app1.len() + 2) as u16).to_be_bytes());
+        con_exif.extend(&app1);
+        con_exif.extend(&jpg[2..]);
+        let f = foto_para_enviar(&con_exif).unwrap();
+        assert_eq!((f.ancho, f.alto), (800, 1600), "girada y reducida a 1600");
+        assert!(!f.jpeg.windows(11).any(|w| w == b"GPS-SECRETO"));
+        assert!(f.miniatura.len() < 8000 && !f.miniatura.is_empty());
+        assert!(foto_para_enviar(b"no es una imagen").is_none());
+    }
+
+    #[test]
+    fn contactos_y_ubicaciones_utiles() {
+        let v = "BEGIN:VCARD\nFN:Ana\nTEL;type=CELL;waid=573001112233:+57 300 1112233\nTEL:123\nEND:VCARD";
+        assert_eq!(texto_contacto(Some("Ana"), Some(v)), "👤 Ana\n+57 300 1112233");
+        assert_eq!(texto_contacto(None, None), "👤 Contacto");
+        assert_eq!(texto_ubicacion("📍", Some("Casa"), None, Some(6.25), Some(-75.5)), "📍 Casa\nhttps://www.google.com/maps?q=6.250000,-75.500000");
+    }
 }

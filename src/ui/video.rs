@@ -326,7 +326,6 @@ pub struct Reproductor {
     /// Clave del reproductor (normalmente el id del mensaje).
     pub id: String,
     pub ruta: PathBuf,
-    pub bucle: bool,
     c: Arc<Compartido>,
     origen: Instant,
     textura: Option<TextureHandle>,
@@ -335,10 +334,6 @@ pub struct Reproductor {
 impl Reproductor {
     /// Arranca la reproducción de `ruta`. `ancho`/`alto`: tamaño conocido del video (0 = averiguarlo).
     /// `con_audio = false` no crea rama de sonido (GIF de WhatsApp). `bucle` vuelve a empezar al acabar.
-    pub fn nuevo(id: &str, ruta: &Path, ancho: u32, alto: u32, con_audio: bool, bucle: bool) -> Self {
-        Self::nuevo_con(id, ruta, ancho, alto, con_audio, bucle, false)
-    }
-
     fn nuevo_con(id: &str, ruta: &Path, ancho: u32, alto: u32, con_audio: bool, bucle: bool, mudo: bool) -> Self {
         let c = Arc::new(Compartido::default());
         c.silencio.store(mudo, Ordering::SeqCst);
@@ -361,7 +356,7 @@ impl Reproductor {
             }
         });
 
-        Reproductor { id: id.to_string(), ruta: ruta.to_path_buf(), bucle, c, origen, textura: None }
+        Reproductor { id: id.to_string(), ruta: ruta.to_path_buf(), c, origen, textura: None }
     }
 
     fn marcar_uso(&self) {
@@ -426,10 +421,6 @@ impl Reproductor {
         if self.c.con_sonido.load(Ordering::SeqCst) {
             silenciar_proceso(self.c.pid.load(Ordering::SeqCst), mudo);
         }
-    }
-
-    pub fn silenciado(&self) -> bool {
-        self.c.silencio.load(Ordering::SeqCst)
     }
 
     /// (segundos transcurridos, duración en segundos; 0 si aún no se conoce).
@@ -612,22 +603,8 @@ pub fn textura(ctx: &egui::Context, id: &str) -> Option<TextureHandle> {
     con(id, |r| r.textura(ctx)).flatten()
 }
 
-/// ¿Es `id` el reproductor activo?
-pub fn activo(id: &str) -> bool {
-    ACTUAL.with(|a| a.borrow().as_ref().is_some_and(|r| r.id == id))
-}
-
 /// Detiene el reproductor activo (al cerrar el visor o cambiar de estado).
 pub fn detener() {
     ACTUAL.with(|a| *a.borrow_mut() = None);
 }
 
-/// Detiene el reproductor activo solo si es el de `id`.
-pub fn detener_si(id: &str) {
-    ACTUAL.with(|a| {
-        let mut a = a.borrow_mut();
-        if a.as_ref().is_some_and(|r| r.id == id) {
-            *a = None;
-        }
-    });
-}
